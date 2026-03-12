@@ -1,0 +1,35 @@
+{
+  "trained_at_utc": "2026-02-25T18:53:23.293907+00:00",
+  "dataset_path": "C:\\Users\\32006\\Desktop\\dlp_LLM_prompt\\data\\foia_sentence_data.txt",
+  "dataset_rows": 5811,
+  "train_rows": 4648,
+  "val_rows": 1163,
+  "random_state": 42,
+  "metrics": {
+    "D0": {
+      "precision": 0.8121212121212121,
+      "recall": 0.7756874095513748,
+      "f1-score": 0.7934863064396743,
+      "support": 691.0
+    },
+    "D1": {
+      "precision": 0.6918489065606361,
+      "recall": 0.7372881355932204,
+      "f1-score": 0.7138461538461538,
+      "support": 472.0
+    },
+    "accuracy": 0.7601031814273431,
+    "macro avg": {
+      "precision": 0.7519850593409241,
+      "recall": 0.7564877725722976,
+      "f1-score": 0.753666230142914,
+      "support": 1163.0
+    },
+    "weighted avg": {
+      "precision": 0.7633090640347187,
+      "recall": 0.7601031814273431,
+      "f1-score": 0.7611645936072223,
+      "support": 1163.0
+    }
+  }
+}
