@@ -1,0 +1,28 @@
+.env
+.env.*
+!.env.example
+
+__pycache__/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.venv/
+venv/
+
+backend/storage/messages/
+
+node_modules/
+dist/
+*.log
+
+# Local model artifacts
+models/deberta_zeroshot/
+models/gliner_pii/
+models/prompt_injection_model/
+
+# Generated outputs
+output/
+output_case1/
+output_case2/
+output_case_pii_attach/
+output_fabricated_demo/

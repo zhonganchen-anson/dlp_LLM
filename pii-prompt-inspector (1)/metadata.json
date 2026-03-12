@@ -1,0 +1,5 @@
+{
+  "name": "PII Prompt Inspector",
+  "description": "An LLM chat interface that inspects prompts for PII and sensitive information before sending them to the model.",
+  "requestFramePermissions": []
+}
