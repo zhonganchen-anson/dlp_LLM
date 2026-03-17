@@ -23,6 +23,11 @@ from transformers import (
     pipeline,
 )
 
+from src.utils.tokenizers import (
+    ensure_gliner_tokenizer_mistral_regex_fix,
+    load_tokenizer_with_mistral_regex_fix,
+)
+
 
 DEFAULT_GLINER_PATH = "./models/gliner_pii"
 DEFAULT_PROMPT_INJECTION_PATH = "./models/prompt_injection_model"
@@ -149,6 +154,7 @@ class DLPClassifierService:
 
     def _load_gliner(self, model_path: str) -> GLiNER:
         local_path = self._require_local_dir(model_path)
+        ensure_gliner_tokenizer_mistral_regex_fix()
         try:
             return GLiNER.from_pretrained(local_path, local_files_only=True)
         except TypeError:
@@ -157,7 +163,11 @@ class DLPClassifierService:
 
     def _load_text_classifier(self, model_path: str) -> Pipeline:
         local_path = self._require_local_dir(model_path)
-        tokenizer = AutoTokenizer.from_pretrained(local_path, local_files_only=True)
+        tokenizer = load_tokenizer_with_mistral_regex_fix(
+            local_path,
+            auto_tokenizer_cls=AutoTokenizer,
+            local_files_only=True,
+        )
         model = AutoModelForSequenceClassification.from_pretrained(
             local_path,
             local_files_only=True,
@@ -171,7 +181,11 @@ class DLPClassifierService:
 
     def _load_zero_shot(self, model_path: str) -> Pipeline:
         local_path = self._require_local_dir(model_path)
-        tokenizer = AutoTokenizer.from_pretrained(local_path, local_files_only=True)
+        tokenizer = load_tokenizer_with_mistral_regex_fix(
+            local_path,
+            auto_tokenizer_cls=AutoTokenizer,
+            local_files_only=True,
+        )
         model = AutoModelForSequenceClassification.from_pretrained(
             local_path,
             local_files_only=True,

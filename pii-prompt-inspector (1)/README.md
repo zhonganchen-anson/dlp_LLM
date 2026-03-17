@@ -1,12 +1,23 @@
 # PII Prompt Inspector UI
 
-Frontend for secure masked LLM chat.
+React frontend for the masked-chat workflow.
+
+## Features
+
+- `New Chat` draft flow
+- sidebar conversation history loaded from the backend
+- inspect-then-confirm sending flow
+- masked-only persisted history indicator
+- model settings for provider/model selection
 
 ## Prerequisites
 
 - Node.js 18+
-- Backend API running from repo root:
-  `uvicorn backend.app:app --host 127.0.0.1 --port 8787 --reload`
+- backend running from the repo root:
+
+```bash
+uvicorn backend.app:app --host 127.0.0.1 --port 8787 --reload
+```
 
 ## Run
 
@@ -17,20 +28,23 @@ npm run dev
 
 Open `http://localhost:3000`.
 
-Use the settings panel to choose a model from the dropdown:
+## Commands
 
-- OpenRouter `meta-llama/llama-3.3-70b-instruct:free`
-- Google AI Studio `google/gemini-3-pro-preview`
-- Google AI Studio `google/gemini-3-flash-preview`
-- Google AI Studio `google/gemini-2.5-flash`
+```bash
+npm run test
+npm run lint
+npm run build
+```
 
-The app calls:
+## Backend routes used
 
 - `GET /api/health`
+- `GET /api/conversations`
+- `GET /api/conversations/{conversation_id}`
 - `POST /api/inspect`
 - `POST /api/chat`
 
 ## Env vars
 
-- `VITE_API_BASE_URL`: absolute backend base URL for browser calls. Defaults to same-origin.
-- `BACKEND_API_PROXY_TARGET`: Vite proxy target for `/api` in dev mode. Default `http://127.0.0.1:8787`.
+- `VITE_API_BASE_URL`: optional absolute backend base URL
+- `BACKEND_API_PROXY_TARGET`: dev proxy target for `/api`

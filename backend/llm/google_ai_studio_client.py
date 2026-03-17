@@ -178,8 +178,9 @@ class GoogleAIStudioClient:
             if response.status_code == 404:
                 raise GoogleAIStudioError(
                     "Google model not found or unsupported for generateContent. "
-                    "Try a current model like `google/gemini-3-pro-preview`, "
-                    "`google/gemini-3-flash-preview`, or `google/gemini-2.5-flash`. "
+                    "Try a current model like `google/gemini-3.1-flash-lite-preview`, "
+                    "`google/gemini-3-pro-preview`, `google/gemini-3-flash-preview`, "
+                    "or `google/gemini-2.5-flash`. "
                     f"body={body}"
                 )
             raise GoogleAIStudioError(

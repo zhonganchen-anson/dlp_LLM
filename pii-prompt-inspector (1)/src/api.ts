@@ -5,6 +5,47 @@ export type ApiAttachment = {
   content_base64?: string;
 };
 
+export type PersistedMessage = {
+  id: string;
+  role: 'user' | 'assistant' | 'system';
+  content: string;
+  status: string;
+  created_at: string;
+  risk_score?: number | null;
+  labels?: string[];
+  classification?: Record<string, unknown>;
+  reasons?: string[];
+  provider?: string | null;
+  model?: string | null;
+  usage?: Record<string, unknown> | null;
+};
+
+export type ConversationSummary = {
+  id: string;
+  title: string;
+  created_at: string;
+  updated_at: string;
+  message_count: number;
+  last_message_preview: string;
+};
+
+export type ConversationDetail = ConversationSummary & {
+  messages: PersistedMessage[];
+};
+
+export type ChatHistorySettings = {
+  chat_retention_hours: number;
+  default_chat_retention_hours: number;
+  deleted_count?: number;
+  deleted_conversation_ids?: string[];
+};
+
+export type DeleteConversationResponse = {
+  ok: boolean;
+  deleted: boolean;
+  conversation_id: string;
+};
+
 export type HealthResponse = {
   ok: boolean;
   openrouter_key_present: boolean;
@@ -13,9 +54,35 @@ export type HealthResponse = {
   outbound_llm_blocked?: boolean;
   risk_block_threshold?: number;
   prompt_attack_block_threshold?: number;
+  force_cuda_configured?: boolean;
   default_models?: {
     openrouter?: string;
     google_ai_studio?: string;
+  };
+};
+
+export type RuntimeStatusResponse = {
+  force_cuda: boolean;
+  cuda_available: boolean;
+  cuda_device_name?: string | null;
+  masker: {
+    backend: string;
+    device: string;
+    force_cuda: boolean;
+  };
+  business_classifier: {
+    device: string;
+    model_name?: string | null;
+  };
+  prompt_injection_classifier: {
+    device: string;
+    model_name?: string | null;
+  };
+  pending_messages: {
+    backend: string;
+    ttl_seconds: number;
+    pending_messages: number;
+    db_path: string;
   };
 };
 
@@ -29,6 +96,7 @@ export type InspectEntity = {
 
 export type InspectResponse = {
   message_id: string;
+  conversation_id?: string | null;
   masked_text: string;
   pii_found: boolean;
   entities: InspectEntity[];
@@ -54,6 +122,7 @@ export type InspectResponse = {
 
 export type ChatResponse = {
   message_id: string;
+  conversation_id?: string | null;
   masked_response: string;
   final_response?: string;
   model: string;
@@ -105,15 +174,19 @@ export function health(): Promise<HealthResponse> {
   return requestJson<HealthResponse>('/api/health');
 }
 
+export function getRuntimeStatus(): Promise<RuntimeStatusResponse> {
+  return requestJson<RuntimeStatusResponse>('/api/runtime');
+}
+
 export function inspect(
   text: string,
   attachments: ApiAttachment[],
-  session_id?: string,
+  conversation_id?: string,
 ): Promise<InspectResponse> {
   return requestJson<InspectResponse>('/api/inspect', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ text, attachments, session_id }),
+    body: JSON.stringify({ text, attachments, conversation_id }),
   });
 }
 
@@ -132,5 +205,32 @@ export function chat(
       temperature: options?.temperature,
       max_tokens: options?.max_tokens,
     }),
+  });
+}
+
+export async function listConversations(): Promise<ConversationSummary[]> {
+  const payload = await requestJson<{ conversations?: ConversationSummary[] }>('/api/conversations');
+  return payload.conversations ?? [];
+}
+
+export function getConversation(conversationId: string): Promise<ConversationDetail> {
+  return requestJson<ConversationDetail>(`/api/conversations/${conversationId}`);
+}
+
+export function deleteConversation(conversationId: string): Promise<DeleteConversationResponse> {
+  return requestJson<DeleteConversationResponse>(`/api/conversations/${conversationId}`, {
+    method: 'DELETE',
+  });
+}
+
+export function getChatHistorySettings(): Promise<ChatHistorySettings> {
+  return requestJson<ChatHistorySettings>('/api/settings/chat-history');
+}
+
+export function updateChatHistorySettings(chat_retention_hours: number): Promise<ChatHistorySettings> {
+  return requestJson<ChatHistorySettings>('/api/settings/chat-history', {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ chat_retention_hours }),
   });
 }

@@ -87,3 +87,34 @@ def test_risk_action_thresholds() -> None:
     assert risk_action_for_score(59) == "WARN"
     assert risk_action_for_score(40) == "WARN"
     assert risk_action_for_score(39) == "ALLOW"
+
+
+def test_business_classifier_retries_on_cpu_after_dtype_mismatch(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    classifier = BusinessSensitiveClassifier(BusinessClassifierConfig())
+    classifier._tokenizer = object()
+    classifier._loaded_device = "cuda"
+
+    class _FailingPipeline:
+        def __call__(self, **_kwargs: object) -> dict[str, object]:
+            raise RuntimeError("mat1 and mat2 must have the same dtype, but got Half and Float")
+
+    reloaded = {"called": False}
+
+    def _reload_current_model_on_cpu() -> None:
+        reloaded["called"] = True
+        classifier._loaded_device = "cpu"
+        classifier._pipeline = lambda **_kwargs: {  # type: ignore[assignment]
+            "labels": ["safe"],
+            "scores": [0.91],
+        }
+
+    classifier._pipeline = _FailingPipeline()
+    monkeypatch.setattr(classifier, "_truncate_text", lambda text: text)
+    monkeypatch.setattr(classifier, "_reload_current_model_on_cpu", _reload_current_model_on_cpu)
+
+    out = classifier.predict_label_probabilities("masked body")
+
+    assert reloaded["called"] is True
+    assert out["safe"] == pytest.approx(0.91)

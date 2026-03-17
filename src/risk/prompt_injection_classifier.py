@@ -9,11 +9,22 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, MutableMapping
 
+from src.utils.tokenizers import load_tokenizer_with_mistral_regex_fix
+
 
 LOGGER = logging.getLogger(__name__)
 
 DEFAULT_MODEL_DIR = "models/prompt_injection_model"
 MAX_TOKENS = 512
+
+
+def _is_retryable_model_runtime_error(exc: Exception) -> bool:
+    message = str(exc).lower()
+    return (
+        "mat1 and mat2 must have the same dtype" in message
+        or "expected mat1 and mat2 to have the same dtype" in message
+        or ("expected scalar type" in message and "but found" in message)
+    )
 
 
 def _clamp01(value: float) -> float:
@@ -72,6 +83,7 @@ class PromptInjectionConfig:
     model_name: str = DEFAULT_MODEL_DIR
     max_tokens: int = MAX_TOKENS
     local_files_only: bool = True
+    force_cuda: bool = False
 
 
 class PromptInjectionClassifier:
@@ -102,24 +114,86 @@ class PromptInjectionClassifier:
             raise RuntimeError("transformers and torch are required for prompt-injection scoring.") from exc
 
         use_cuda = bool(torch.cuda.is_available())
-        device_index = 0 if use_cuda else -1
-        self._loaded_device = "cuda" if use_cuda else "cpu"
+        if self.config.force_cuda and not use_cuda:
+            raise RuntimeError("DLP_FORCE_CUDA=true but CUDA is unavailable for prompt-injection scoring.")
+        try:
+            self._load_pipeline(
+                use_cuda=use_cuda,
+                torch_module=torch,
+                auto_model_cls=AutoModelForSequenceClassification,
+                auto_tokenizer_cls=AutoTokenizer,
+                pipeline_factory=pipeline,
+            )
+        except Exception as exc:
+            if not use_cuda or self.config.force_cuda:
+                raise
+            LOGGER.warning(
+                "Failed to load prompt-injection classifier on cuda: %s. Retrying on CPU.",
+                exc,
+            )
+            self._load_pipeline(
+                use_cuda=False,
+                torch_module=torch,
+                auto_model_cls=AutoModelForSequenceClassification,
+                auto_tokenizer_cls=AutoTokenizer,
+                pipeline_factory=pipeline,
+            )
 
-        tokenizer = AutoTokenizer.from_pretrained(
+    def _load_pipeline(
+        self,
+        *,
+        use_cuda: bool,
+        torch_module: Any,
+        auto_model_cls: Any,
+        auto_tokenizer_cls: Any,
+        pipeline_factory: Any,
+    ) -> None:
+        tokenizer = load_tokenizer_with_mistral_regex_fix(
+            self.config.model_name,
+            auto_tokenizer_cls=auto_tokenizer_cls,
+            local_files_only=self.config.local_files_only,
+        )
+        model = auto_model_cls.from_pretrained(
             self.config.model_name,
             local_files_only=self.config.local_files_only,
         )
-        model = AutoModelForSequenceClassification.from_pretrained(
-            self.config.model_name,
-            local_files_only=self.config.local_files_only,
-        )
-        self._pipeline = pipeline(
+        # Keep model weights in float32 to avoid mixed fp16/fp32 matmul failures.
+        model = model.to(dtype=torch_module.float32)
+        model.eval()
+        device_index = 0 if use_cuda else -1
+        self._pipeline = pipeline_factory(
             task="text-classification",
             model=model,
             tokenizer=tokenizer,
             device=device_index,
         )
+        self._loaded_device = "cuda" if use_cuda else "cpu"
         self._loaded_model_name = self.config.model_name
+
+    def _reload_current_model_on_cpu(self) -> None:
+        try:
+            import torch
+            from transformers import AutoModelForSequenceClassification, AutoTokenizer, pipeline
+        except Exception as exc:  # pragma: no cover - import guard
+            raise RuntimeError("transformers and torch are required for prompt-injection scoring.") from exc
+
+        self._pipeline = None
+        self._load_pipeline(
+            use_cuda=False,
+            torch_module=torch,
+            auto_model_cls=AutoModelForSequenceClassification,
+            auto_tokenizer_cls=AutoTokenizer,
+            pipeline_factory=pipeline,
+        )
+
+    def _run_pipeline(self, masked_text: str) -> Any:
+        assert self._pipeline is not None
+        return self._pipeline(
+            masked_text or "",
+            truncation=True,
+            max_length=self.config.max_tokens,
+            top_k=None,
+        )
 
     def _require_loaded(self) -> None:
         if self._pipeline is None:
@@ -127,13 +201,17 @@ class PromptInjectionClassifier:
 
     def predict_label_probabilities(self, masked_text: str) -> Dict[str, float]:
         self._require_loaded()
-        assert self._pipeline is not None
-        raw = self._pipeline(
-            masked_text or "",
-            truncation=True,
-            max_length=self.config.max_tokens,
-            top_k=None,
-        )
+        try:
+            raw = self._run_pipeline(masked_text)
+        except RuntimeError as exc:
+            if self._loaded_device != "cuda" or not _is_retryable_model_runtime_error(exc) or self.config.force_cuda:
+                raise
+            LOGGER.warning(
+                "Retrying prompt-injection classifier inference on CPU after CUDA runtime failure: %s",
+                exc,
+            )
+            self._reload_current_model_on_cpu()
+            raw = self._run_pipeline(masked_text)
         rows = _normalize_output(raw)
         normalized: MutableMapping[str, float] = {}
         for row in rows:
@@ -171,7 +249,11 @@ _DEFAULT_LOCK = threading.Lock()
 _DEFAULT_CLASSIFIER: PromptInjectionClassifier | None = None
 
 
-def build_local_prompt_injection_classifier(model_dir: str | Path) -> PromptInjectionClassifier:
+def build_local_prompt_injection_classifier(
+    model_dir: str | Path,
+    *,
+    force_cuda: bool = False,
+) -> PromptInjectionClassifier:
     model_path = Path(model_dir).resolve()
     if not model_path.exists() or not model_path.is_dir():
         raise FileNotFoundError(f"Local prompt-injection model directory not found: {model_path}")
@@ -180,6 +262,7 @@ def build_local_prompt_injection_classifier(model_dir: str | Path) -> PromptInje
         config=PromptInjectionConfig(
             model_name=str(model_path),
             local_files_only=True,
+            force_cuda=force_cuda,
         )
     )
     classifier.load()
