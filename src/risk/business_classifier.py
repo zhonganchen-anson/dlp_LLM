@@ -6,7 +6,9 @@ import logging
 import threading
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Dict, Mapping, MutableMapping, Sequence
+from typing import Any, Dict, Mapping, MutableMapping, Sequence
+
+from src.utils.tokenizers import load_tokenizer_with_mistral_regex_fix
 
 
 LOGGER = logging.getLogger(__name__)
@@ -25,6 +27,15 @@ DEFAULT_CANDIDATE_LABELS: tuple[str, ...] = (
 )
 SAFE_LABEL = "safe"
 MAX_TOKENS = 512
+
+
+def _is_retryable_model_runtime_error(exc: Exception) -> bool:
+    message = str(exc).lower()
+    return (
+        "mat1 and mat2 must have the same dtype" in message
+        or "expected mat1 and mat2 to have the same dtype" in message
+        or ("expected scalar type" in message and "but found" in message)
+    )
 
 
 def _clamp01(value: float) -> float:
@@ -54,6 +65,7 @@ class BusinessClassifierConfig:
     max_tokens: int = MAX_TOKENS
     hypothesis_template: str = "This text is {}."
     local_files_only: bool = False
+    force_cuda: bool = False
 
 
 class BusinessSensitiveClassifier:
@@ -88,9 +100,8 @@ class BusinessSensitiveClassifier:
             ) from exc
 
         use_cuda = bool(torch.cuda.is_available())
-        device_index = 0 if use_cuda else -1
-        self._loaded_device = "cuda" if use_cuda else "cpu"
-
+        if self.config.force_cuda and not use_cuda:
+            raise RuntimeError("DLP_FORCE_CUDA=true but CUDA is unavailable for the business classifier.")
         candidates = [self.config.model_name]
         for fallback in self.config.fallback_model_names:
             if fallback not in candidates:
@@ -99,29 +110,116 @@ class BusinessSensitiveClassifier:
         last_error: Exception | None = None
         for candidate in candidates:
             try:
-                self._tokenizer = AutoTokenizer.from_pretrained(
-                    candidate,
-                    local_files_only=self.config.local_files_only,
+                self._load_candidate_pipeline(
+                    candidate=candidate,
+                    use_cuda=use_cuda,
+                    torch_module=torch,
+                    auto_model_cls=AutoModelForSequenceClassification,
+                    auto_tokenizer_cls=AutoTokenizer,
+                    pipeline_factory=pipeline,
                 )
-                model = AutoModelForSequenceClassification.from_pretrained(
-                    candidate,
-                    local_files_only=self.config.local_files_only,
-                )
-                self._pipeline = pipeline(
-                    task="zero-shot-classification",
-                    model=model,
-                    tokenizer=self._tokenizer,
-                    device=device_index,
-                )
-                self._loaded_model_name = candidate
                 return
             except Exception as exc:
                 last_error = exc
-                LOGGER.warning("Failed to load model '%s': %s", candidate, exc)
+                LOGGER.warning(
+                    "Failed to load business classifier model '%s' on %s: %s",
+                    candidate,
+                    "cuda" if use_cuda else "cpu",
+                    exc,
+                )
+                if use_cuda and not self.config.force_cuda:
+                    try:
+                        self._load_candidate_pipeline(
+                            candidate=candidate,
+                            use_cuda=False,
+                            torch_module=torch,
+                            auto_model_cls=AutoModelForSequenceClassification,
+                            auto_tokenizer_cls=AutoTokenizer,
+                            pipeline_factory=pipeline,
+                        )
+                        LOGGER.warning(
+                            "Loaded business classifier model '%s' on CPU after CUDA load failure.",
+                            candidate,
+                        )
+                        return
+                    except Exception as cpu_exc:
+                        last_error = cpu_exc
+                        LOGGER.warning(
+                            "Failed to load business classifier model '%s' on CPU fallback: %s",
+                            candidate,
+                            cpu_exc,
+                        )
 
         if last_error is not None:
             raise last_error
         raise RuntimeError("No candidate model configured for business classifier.")
+
+    def _load_candidate_pipeline(
+        self,
+        *,
+        candidate: str,
+        use_cuda: bool,
+        torch_module: Any,
+        auto_model_cls: Any,
+        auto_tokenizer_cls: Any,
+        pipeline_factory: Any,
+    ) -> None:
+        tokenizer = load_tokenizer_with_mistral_regex_fix(
+            candidate,
+            auto_tokenizer_cls=auto_tokenizer_cls,
+            local_files_only=self.config.local_files_only,
+        )
+        model = auto_model_cls.from_pretrained(
+            candidate,
+            local_files_only=self.config.local_files_only,
+        )
+        # Local checkpoints may materialize half-precision weights on CUDA. Normalize
+        # to float32 so inference does not mix fp16 model weights with fp32 activations.
+        model = model.to(dtype=torch_module.float32)
+        model.eval()
+        device_index = 0 if use_cuda else -1
+
+        self._tokenizer = tokenizer
+        self._pipeline = pipeline_factory(
+            task="zero-shot-classification",
+            model=model,
+            tokenizer=tokenizer,
+            device=device_index,
+        )
+        self._loaded_device = "cuda" if use_cuda else "cpu"
+        self._loaded_model_name = candidate
+
+    def _reload_current_model_on_cpu(self) -> None:
+        try:
+            import torch
+            from transformers import AutoModelForSequenceClassification, AutoTokenizer, pipeline
+        except Exception as exc:  # pragma: no cover - import guard
+            raise RuntimeError(
+                "transformers and torch are required for zero-shot classification."
+            ) from exc
+
+        self._pipeline = None
+        self._tokenizer = None
+        self._load_candidate_pipeline(
+            candidate=self._loaded_model_name or self.config.model_name,
+            use_cuda=False,
+            torch_module=torch,
+            auto_model_cls=AutoModelForSequenceClassification,
+            auto_tokenizer_cls=AutoTokenizer,
+            pipeline_factory=pipeline,
+        )
+
+    def _run_pipeline(self, truncated: str) -> Dict[str, Any]:
+        assert self._pipeline is not None
+        result = self._pipeline(
+            sequences=truncated,
+            candidate_labels=list(self.config.candidate_labels),
+            multi_label=True,
+            hypothesis_template=self.config.hypothesis_template,
+            truncation=True,
+            max_length=self.config.max_tokens,
+        )
+        return dict(result)
 
     def _require_loaded(self) -> None:
         if self._pipeline is None or self._tokenizer is None:
@@ -143,16 +241,18 @@ class BusinessSensitiveClassifier:
     def predict_label_probabilities(self, masked_text: str) -> Dict[str, float]:
         """Return probability for each configured label."""
         self._require_loaded()
-        assert self._pipeline is not None
         truncated = self._truncate_text(masked_text)
-        result = self._pipeline(
-            sequences=truncated,
-            candidate_labels=list(self.config.candidate_labels),
-            multi_label=True,
-            hypothesis_template=self.config.hypothesis_template,
-            truncation=True,
-            max_length=self.config.max_tokens,
-        )
+        try:
+            result = self._run_pipeline(truncated)
+        except RuntimeError as exc:
+            if self._loaded_device != "cuda" or not _is_retryable_model_runtime_error(exc) or self.config.force_cuda:
+                raise
+            LOGGER.warning(
+                "Retrying business classifier inference on CPU after CUDA runtime failure: %s",
+                exc,
+            )
+            self._reload_current_model_on_cpu()
+            result = self._run_pipeline(truncated)
 
         labels = result.get("labels", [])
         scores = result.get("scores", [])
@@ -241,7 +341,11 @@ def get_default_classifier() -> BusinessSensitiveClassifier:
         return _DEFAULT_CLASSIFIER
 
 
-def build_local_classifier(model_dir: str | Path) -> BusinessSensitiveClassifier:
+def build_local_classifier(
+    model_dir: str | Path,
+    *,
+    force_cuda: bool = False,
+) -> BusinessSensitiveClassifier:
     """Build a classifier from a local model directory with no network usage."""
     model_path = Path(model_dir).resolve()
     if not model_path.exists() or not model_path.is_dir():
@@ -252,6 +356,7 @@ def build_local_classifier(model_dir: str | Path) -> BusinessSensitiveClassifier
             model_name=str(model_path),
             fallback_model_names=(),
             local_files_only=True,
+            force_cuda=force_cuda,
         )
     )
     classifier.load()

@@ -26,3 +26,8 @@ output_case1/
 output_case2/
 output_case_pii_attach/
 output_fabricated_demo/
+
+# Local app data
+data/*.db
+data/*.db-shm
+data/*.db-wal

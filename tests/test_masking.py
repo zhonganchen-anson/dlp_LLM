@@ -1,3 +1,5 @@
+import pytest
+
 from src.pii.gliner_mask import GlinerPIIMasker
 
 
@@ -38,3 +40,48 @@ def test_regex_fallback_detects_regulated_identifiers() -> None:
     assert {"IP_ADDRESS", "MAC_ADDRESS"}.issubset(labels)
     assert "<SSN_1>" in masked
     assert "<BANK_ACCOUNT_1>" in masked
+
+
+def test_gliner_retries_on_cpu_after_dtype_mismatch(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    masker = GlinerPIIMasker(
+        model_name_or_path="models/gliner",
+        force_regex_fallback=True,
+    )
+    masker.backend = "gliner"
+    masker.device = "cuda"
+
+    class _FailingModel:
+        def predict_entities(self, *_args: object, **_kwargs: object):
+            raise RuntimeError("expected scalar type Half but found Float")
+
+    reloaded = {"called": False}
+
+    def _reload_model_on_cpu() -> None:
+        reloaded["called"] = True
+        masker.device = "cpu"
+
+        class _RecoveredModel:
+            @staticmethod
+            def predict_entities(*_args: object, **_kwargs: object):
+                return [
+                    {
+                        "start": 0,
+                        "end": 16,
+                        "label": "email",
+                        "text": "jane@example.com",
+                        "score": 0.98,
+                    }
+                ]
+
+        masker.model = _RecoveredModel()
+
+    masker.model = _FailingModel()
+    monkeypatch.setattr(masker, "_reload_model_on_cpu", _reload_model_on_cpu)
+
+    spans = masker.detect_entities("jane@example.com")
+
+    assert reloaded["called"] is True
+    assert spans[0]["label"] == "EMAIL"
+    assert spans[0]["text"] == "jane@example.com"

@@ -16,8 +16,10 @@ from backend.llm.google_ai_studio_client import (
     GOOGLE_DEFAULT_MODEL,
     GoogleAIStudioClient,
 )
+from backend.llm.langchain_chat_runner import LangChainChatRunner
 from backend.llm.openrouter_client import DEFAULT_MODEL, OpenRouterClient
 from backend.privacy.mask_unmask import apply_mask, unmask_text
+from backend.storage.conversation_store import ConversationStore
 from backend.storage.session_store import SessionStore, StoredMessage
 from src.extract.router import FileExtraction, extract_attachments
 from src.pii.gliner_mask import GlinerPIIMasker
@@ -171,9 +173,13 @@ def _collect_extraction_failures(extractions: List[FileExtraction]) -> List[dict
 
 
 def _load_prompt_injection_classifier(models_dir: Path):
+    force_cuda = _env_flag("DLP_FORCE_CUDA", False)
     model_dir = models_dir / "prompt_injection_model"
     try:
-        classifier = build_local_prompt_injection_classifier(model_dir)
+        classifier = build_local_prompt_injection_classifier(
+            model_dir,
+            force_cuda=force_cuda,
+        )
         LOGGER.info(
             "Prompt-injection classifier loaded from local path %s (device=%s)",
             model_dir,
@@ -186,15 +192,21 @@ def _load_prompt_injection_classifier(models_dir: Path):
             model_dir,
             exc,
         )
+        if force_cuda:
+            raise
         fallback = SafeFallbackPromptInjectionClassifier()
         fallback.load()
         return fallback
 
 
 def _load_business_classifier(models_dir: Path):
+    force_cuda = _env_flag("DLP_FORCE_CUDA", False)
     model_dir = models_dir / "deberta_zeroshot"
     try:
-        classifier = build_local_classifier(model_dir)
+        classifier = build_local_classifier(
+            model_dir,
+            force_cuda=force_cuda,
+        )
         LOGGER.info(
             "Business classifier loaded from local path %s (device=%s)",
             model_dir,
@@ -207,6 +219,8 @@ def _load_business_classifier(models_dir: Path):
             model_dir,
             exc,
         )
+        if force_cuda:
+            raise
         fallback = SafeFallbackBusinessClassifier()
         fallback.load()
         return fallback
@@ -247,7 +261,7 @@ def _extract_attachments(attachments: List[Dict[str, Any]], policy: Dict[str, An
 
 
 class MaskedLLMFlow:
-    """Server-side masked LLM workflow with TTL cache."""
+    """Server-side masked LLM workflow with TTL handoff and persistent history."""
 
     def __init__(
         self,
@@ -258,8 +272,11 @@ class MaskedLLMFlow:
         openrouter_client: OpenRouterClient | None = None,
         google_ai_studio_client: GoogleAIStudioClient | None = None,
         store: SessionStore | None = None,
+        conversation_store: ConversationStore | None = None,
+        chat_runner: LangChainChatRunner | None = None,
     ) -> None:
         self.models_dir = Path(models_dir)
+        self.force_cuda = _env_flag("DLP_FORCE_CUDA", False)
         # Keep local model loading offline-safe; does not block outbound LLM API calls.
         self.absolute_offline = _env_flag("DLP_ABSOLUTE_OFFLINE", True)
         if self.absolute_offline:
@@ -274,6 +291,7 @@ class MaskedLLMFlow:
             model_name_or_path=self.policy["pii"]["gliner_model"],
             labels=self.policy["pii"]["labels"],
             debug=False,
+            force_cuda=self.force_cuda,
         )
         self.business_classifier = _load_business_classifier(self.models_dir)
         self.prompt_injection_classifier = _load_prompt_injection_classifier(self.models_dir)
@@ -281,15 +299,124 @@ class MaskedLLMFlow:
         self.google_ai_studio_client = google_ai_studio_client or GoogleAIStudioClient()
         self.store = store or SessionStore(
             ttl_seconds=ttl_seconds,
+            db_path=os.getenv("DLP_SESSION_DB_PATH", "data/session_state.db"),
             persist_enabled=_env_flag("DLP_PERSIST_MASKED_DEBUG", False),
             persist_dir=os.getenv("DLP_PERSIST_DIR", "backend/storage/messages"),
             persist_masked_only=not _env_flag("DLP_PERSIST_INCLUDE_MASK_MAP", False),
         )
+        self.conversation_store = conversation_store or ConversationStore(
+            os.getenv("DLP_CHAT_DB_PATH", "data/chat_history.db")
+        )
+        self.chat_runner = chat_runner or LangChainChatRunner()
         self.max_model_input_chars = int(os.getenv("DLP_MAX_MODEL_INPUT_CHARS", "18000"))
         self.max_attachment_chunks = int(os.getenv("DLP_MAX_ATTACHMENT_CHUNKS", "40"))
         self.risk_block_threshold = float(os.getenv("DLP_RISK_BLOCK_THRESHOLD", "80"))
         self.prompt_injection_label_threshold = float(os.getenv("DLP_PROMPT_INJECTION_LABEL_THRESHOLD", "0.5"))
         self.prompt_attack_block_threshold = float(os.getenv("DLP_PROMPT_ATTACK_BLOCK_THRESHOLD", "0.80"))
+
+    def runtime_status(self) -> Dict[str, Any]:
+        cuda_available = False
+        cuda_device_name: str | None = None
+        try:
+            import torch
+
+            cuda_available = bool(torch.cuda.is_available())
+            if cuda_available:
+                cuda_device_name = str(torch.cuda.get_device_name(0))
+        except Exception:
+            cuda_available = False
+            cuda_device_name = None
+
+        return {
+            "force_cuda": self.force_cuda,
+            "cuda_available": cuda_available,
+            "cuda_device_name": cuda_device_name,
+            "masker": self.masker.runtime_info(),
+            "business_classifier": {
+                "device": getattr(self.business_classifier, "loaded_device", "unknown"),
+                "model_name": getattr(self.business_classifier, "loaded_model_name", None),
+            },
+            "prompt_injection_classifier": {
+                "device": getattr(self.prompt_injection_classifier, "loaded_device", "unknown"),
+                "model_name": getattr(self.prompt_injection_classifier, "loaded_model_name", None),
+            },
+            "pending_messages": self.store.runtime_stats(),
+        }
+
+    @staticmethod
+    def _resolve_conversation_id(
+        conversation_id: str | None = None,
+        session_id: str | None = None,
+    ) -> str | None:
+        return conversation_id or session_id
+
+    @staticmethod
+    def _record_conversation_id(record: StoredMessage) -> str | None:
+        return record.conversation_id or record.session_id
+
+    def list_conversations(self) -> List[Dict[str, Any]]:
+        return self.conversation_store.list_conversations()
+
+    def get_conversation(self, conversation_id: str) -> Dict[str, Any]:
+        conversation = self.conversation_store.get_conversation(conversation_id)
+        if conversation is None:
+            raise KeyError(f"Unknown conversation_id: {conversation_id}")
+        return conversation
+
+    def get_conversation_settings(self) -> Dict[str, Any]:
+        settings = self.conversation_store.get_settings()
+        cleanup = self.conversation_store.purge_expired_conversations()
+        return {
+            **settings,
+            "deleted_count": cleanup["deleted_count"],
+            "deleted_conversation_ids": cleanup["deleted_conversation_ids"],
+        }
+
+    def update_conversation_settings(self, *, chat_retention_hours: int) -> Dict[str, Any]:
+        settings = self.conversation_store.set_chat_retention_hours(chat_retention_hours)
+        cleanup = self.conversation_store.purge_expired_conversations()
+        return {
+            **settings,
+            "deleted_count": cleanup["deleted_count"],
+            "deleted_conversation_ids": cleanup["deleted_conversation_ids"],
+        }
+
+    def delete_conversation(self, conversation_id: str) -> Dict[str, Any]:
+        deleted = self.conversation_store.delete_conversation(conversation_id)
+        if not deleted:
+            raise KeyError(f"Unknown conversation_id: {conversation_id}")
+        return {
+            "ok": True,
+            "deleted": True,
+            "conversation_id": conversation_id,
+        }
+
+    def _persist_turn(
+        self,
+        *,
+        record: StoredMessage,
+        assistant_content: str,
+        assistant_status: str,
+        provider: str,
+        model: str,
+        usage: Dict[str, Any] | None,
+    ) -> Dict[str, Any]:
+        summary = self.conversation_store.persist_turn(
+            conversation_id=self._record_conversation_id(record),
+            user_content=record.masked_prompt,
+            assistant_content=assistant_content,
+            assistant_status=assistant_status,
+            risk_score=float(record.risk_score),
+            labels=record.labels,
+            classification=record.classification,
+            reasons=record.reasons,
+            provider=provider,
+            model=model,
+            usage=usage,
+        )
+        record.conversation_id = str(summary["id"])
+        record.session_id = record.session_id or record.conversation_id
+        return summary
 
     def _risk_analysis(
         self,
@@ -461,10 +588,15 @@ class MaskedLLMFlow:
         *,
         prompt_text: str,
         attachments: List[Dict[str, Any]] | None = None,
+        conversation_id: str | None = None,
         session_id: str | None = None,
     ) -> Dict[str, Any]:
         prompt = prompt_text or ""
         attachment_payload = attachments or []
+        resolved_conversation_id = self._resolve_conversation_id(
+            conversation_id=conversation_id,
+            session_id=session_id,
+        )
 
         masked_prompt, mask_map, pii_entities_raw, redaction_summary = apply_mask(
             prompt,
@@ -506,7 +638,8 @@ class MaskedLLMFlow:
         message_id = uuid.uuid4().hex
         record = StoredMessage(
             message_id=message_id,
-            session_id=session_id,
+            conversation_id=resolved_conversation_id,
+            session_id=resolved_conversation_id,
             masked_prompt=model_input_text,
             mask_map=combined_mask_map,
             pii_entities=pii_entities_public,
@@ -521,6 +654,7 @@ class MaskedLLMFlow:
 
         return {
             "message_id": message_id,
+            "conversation_id": resolved_conversation_id,
             "masked_text": model_input_text,
             "pii_found": bool(pii_entities_public),
             "entities": pii_entities_public,
@@ -546,20 +680,33 @@ class MaskedLLMFlow:
         if record is None:
             raise KeyError(f"Unknown or expired message_id: {message_id}")
 
+        resolved_model = model or DEFAULT_MODEL
+        provider = _model_provider(resolved_model)
+        conversation_id = self._record_conversation_id(record)
+
         if self.block_outbound_llm:
             warning = (
                 "Request blocked by policy. "
                 "Outbound LLM calls are disabled (DLP_BLOCK_OUTBOUND_LLM=true)."
             )
             LOGGER.warning(
-                "Blocked outbound LLM call message_id=%s session_id=%s reason=block_outbound_llm",
+                "Blocked outbound LLM call message_id=%s conversation_id=%s reason=block_outbound_llm",
                 message_id,
-                record.session_id,
+                conversation_id,
+            )
+            summary = self._persist_turn(
+                record=record,
+                assistant_content=warning,
+                assistant_status="blocked",
+                provider="blocked_outbound_policy",
+                model=resolved_model,
+                usage=None,
             )
             payload: Dict[str, Any] = {
                 "message_id": message_id,
+                "conversation_id": summary["id"],
                 "masked_response": warning,
-                "model": model or DEFAULT_MODEL,
+                "model": resolved_model,
                 "provider": "blocked_outbound_policy",
                 "usage": None,
                 "warning": warning,
@@ -570,6 +717,7 @@ class MaskedLLMFlow:
             }
             if unmask_output:
                 payload["final_response"] = warning
+            self.store.delete(message_id)
             return payload
 
         risk_score = float(record.risk_score)
@@ -582,17 +730,26 @@ class MaskedLLMFlow:
                 "No upstream LLM call was made."
             )
             LOGGER.warning(
-                "Blocked outbound LLM call message_id=%s session_id=%s risk_score=%.2f action=%s threshold=%.2f",
+                "Blocked outbound LLM call message_id=%s conversation_id=%s risk_score=%.2f action=%s threshold=%.2f",
                 message_id,
-                record.session_id,
+                conversation_id,
                 risk_score,
                 risk_action,
                 self.risk_block_threshold,
             )
+            summary = self._persist_turn(
+                record=record,
+                assistant_content=warning,
+                assistant_status="blocked",
+                provider="blocked_by_risk",
+                model=resolved_model,
+                usage=None,
+            )
             payload: Dict[str, Any] = {
                 "message_id": message_id,
+                "conversation_id": summary["id"],
                 "masked_response": warning,
-                "model": model or DEFAULT_MODEL,
+                "model": resolved_model,
                 "provider": "blocked_by_risk",
                 "usage": None,
                 "warning": warning,
@@ -606,6 +763,7 @@ class MaskedLLMFlow:
             }
             if unmask_output:
                 payload["final_response"] = warning
+            self.store.delete(message_id)
             return payload
 
         prompt_attack_probability = float(record.classification.get("prompt_attack_probability", 0.0))
@@ -617,16 +775,25 @@ class MaskedLLMFlow:
                 "No upstream LLM call was made."
             )
             LOGGER.warning(
-                "Blocked outbound LLM call message_id=%s session_id=%s prompt_attack_probability=%.3f threshold=%.3f",
+                "Blocked outbound LLM call message_id=%s conversation_id=%s prompt_attack_probability=%.3f threshold=%.3f",
                 message_id,
-                record.session_id,
+                conversation_id,
                 prompt_attack_probability,
                 self.prompt_attack_block_threshold,
             )
+            summary = self._persist_turn(
+                record=record,
+                assistant_content=warning,
+                assistant_status="blocked",
+                provider="blocked_by_guardrail",
+                model=resolved_model,
+                usage=None,
+            )
             payload: Dict[str, Any] = {
                 "message_id": message_id,
+                "conversation_id": summary["id"],
                 "masked_response": warning,
-                "model": model or DEFAULT_MODEL,
+                "model": resolved_model,
                 "provider": "blocked_by_guardrail",
                 "usage": None,
                 "warning": warning,
@@ -639,35 +806,39 @@ class MaskedLLMFlow:
             }
             if unmask_output:
                 payload["final_response"] = warning
+            self.store.delete(message_id)
             return payload
 
-        messages = [
-            {"role": "system", "content": MASKED_SYSTEM_PROMPT},
-            {"role": "user", "content": record.masked_prompt},
-        ]
-        provider = _model_provider(model)
-        resolved_model = model or DEFAULT_MODEL
-        if provider == "google_ai_studio":
-            if not resolved_model:
-                resolved_model = GOOGLE_DEFAULT_MODEL
-            masked_response, usage = self.google_ai_studio_client.chat(
-                messages=messages,
-                model=resolved_model,
-                temperature=temperature,
-                max_tokens=max_tokens,
-                stream=False,
-            )
-        else:
-            masked_response, usage = self.openrouter_client.chat(
-                messages=messages,
-                model=resolved_model,
-                temperature=temperature,
-                max_tokens=max_tokens,
-                stream=False,
-            )
+        if provider == "google_ai_studio" and not resolved_model:
+            resolved_model = GOOGLE_DEFAULT_MODEL
+        history = (
+            self.conversation_store.get_langchain_history(conversation_id)
+            if conversation_id
+            else []
+        )
+        chat_result = self.chat_runner.invoke(
+            provider=provider,
+            model=resolved_model,
+            system_prompt=MASKED_SYSTEM_PROMPT,
+            history=history,
+            user_prompt=record.masked_prompt,
+            temperature=temperature,
+            max_tokens=max_tokens,
+        )
+        masked_response = chat_result.content
+        usage = chat_result.usage
+        summary = self._persist_turn(
+            record=record,
+            assistant_content=masked_response,
+            assistant_status="completed",
+            provider=provider,
+            model=resolved_model,
+            usage=usage,
+        )
 
         payload: Dict[str, Any] = {
             "message_id": message_id,
+            "conversation_id": summary["id"],
             "masked_response": masked_response,
             "model": resolved_model,
             "provider": provider,
@@ -675,6 +846,7 @@ class MaskedLLMFlow:
         }
         if unmask_output:
             payload["final_response"] = unmask_text(masked_response, record.mask_map)
+        self.store.delete(message_id)
         return payload
 
     def run_masked_llm(
@@ -683,6 +855,7 @@ class MaskedLLMFlow:
         prompt_text: str,
         attachments: List[Dict[str, Any]] | None = None,
         unmask_output: bool = False,
+        conversation_id: str | None = None,
         session_id: str | None = None,
         model: str = DEFAULT_MODEL,
         temperature: float = 0.2,
@@ -691,6 +864,7 @@ class MaskedLLMFlow:
         inspected = self.inspect(
             prompt_text=prompt_text,
             attachments=attachments,
+            conversation_id=conversation_id,
             session_id=session_id,
         )
         chatted = self.chat(
@@ -719,11 +893,13 @@ def run_masked_llm(
     prompt_text: str,
     attachments: List[Dict[str, Any]] | None = None,
     unmask_output: bool = False,
+    conversation_id: str | None = None,
     session_id: str | None = None,
 ) -> Dict[str, Any]:
     return get_default_flow().run_masked_llm(
         prompt_text=prompt_text,
         attachments=attachments,
         unmask_output=unmask_output,
+        conversation_id=conversation_id,
         session_id=session_id,
     )

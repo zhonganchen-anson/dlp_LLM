@@ -9,6 +9,8 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Dict, List, Tuple
 
+from src.utils.tokenizers import ensure_gliner_tokenizer_mistral_regex_fix
+
 
 LOGGER = logging.getLogger(__name__)
 
@@ -53,6 +55,23 @@ GLINER_QUERY_TO_CANONICAL = {
     "ip address": "IP_ADDRESS",
     "mac address": "MAC_ADDRESS",
 }
+
+
+def _cuda_available() -> bool:
+    try:
+        import torch
+    except Exception:
+        return False
+    return bool(torch.cuda.is_available())
+
+
+def _is_retryable_model_runtime_error(exc: Exception) -> bool:
+    message = str(exc).lower()
+    return (
+        "mat1 and mat2 must have the same dtype" in message
+        or "expected mat1 and mat2 to have the same dtype" in message
+        or ("expected scalar type" in message and "but found" in message)
+    )
 
 
 @dataclass
@@ -199,14 +218,45 @@ class GlinerPIIMasker:
         labels: List[str] | None = None,
         debug: bool = False,
         force_regex_fallback: bool = False,
+        force_cuda: bool = False,
     ):
         self.model_name_or_path = model_name_or_path
         self.labels = labels or CANONICAL_LABELS
         self.debug = debug
         self.force_regex_fallback = force_regex_fallback
+        self.force_cuda = force_cuda
         self.model = None
         self.backend = "regex_fallback"
+        self.device = "cpu"
         self._load_model()
+
+    def runtime_info(self) -> Dict[str, Any]:
+        return {
+            "backend": self.backend,
+            "device": self.device,
+            "force_cuda": self.force_cuda,
+        }
+
+    def _build_gliner_model(self, target_device: str):
+        from gliner import GLiNER  # type: ignore
+
+        ensure_gliner_tokenizer_mistral_regex_fix()
+        model = GLiNER.from_pretrained(self.model_name_or_path, local_files_only=True)
+        if hasattr(model, "to"):
+            try:
+                import torch
+
+                model = model.to(dtype=torch.float32)
+            except Exception:
+                pass
+            if target_device == "cuda":
+                model = model.to("cuda")
+        return model
+
+    def _reload_model_on_cpu(self) -> None:
+        self.model = self._build_gliner_model("cpu")
+        self.backend = "gliner"
+        self.device = "cpu"
 
     def _load_model(self) -> None:
         if self.force_regex_fallback:
@@ -224,12 +274,36 @@ class GlinerPIIMasker:
             )
             return
 
+        target_device = "cuda" if _cuda_available() else "cpu"
+        if self.force_cuda and target_device != "cuda":
+            raise RuntimeError("DLP_FORCE_CUDA=true but CUDA is unavailable for GLiNER.")
+
         try:
-            self.model = GLiNER.from_pretrained(self.model_name_or_path, local_files_only=True)
+            self.model = self._build_gliner_model(target_device)
             self.backend = "gliner"
-        except Exception:
+            self.device = target_device
+        except Exception as exc:
+            if target_device == "cuda" and not self.force_cuda:
+                LOGGER.warning(
+                    "Failed to load GLiNER on cuda (%s). Retrying on CPU.",
+                    exc,
+                )
+                try:
+                    self._reload_model_on_cpu()
+                    return
+                except Exception as cpu_exc:
+                    exc = cpu_exc
+                    target_device = "cpu"
+            if self.force_cuda:
+                raise RuntimeError(f"Failed to load GLiNER on CUDA: {exc}") from exc
+            LOGGER.warning(
+                "Failed to load GLiNER on %s (%s). Falling back to regex backend.",
+                target_device,
+                exc,
+            )
             self.model = None
             self.backend = "regex_fallback"
+            self.device = "cpu"
 
     def _detect_with_gliner(self, text: str) -> List[Dict[str, Any]]:
         if self.model is None:
@@ -237,8 +311,27 @@ class GlinerPIIMasker:
         query_labels = list(GLINER_QUERY_TO_CANONICAL.keys())
         try:
             raw = self.model.predict_entities(text, labels=query_labels)
-        except Exception:
-            return []
+        except Exception as exc:
+            if self.device == "cuda" and _is_retryable_model_runtime_error(exc) and not self.force_cuda:
+                LOGGER.warning(
+                    "Retrying GLiNER inference on CPU after CUDA runtime failure: %s",
+                    exc,
+                )
+                try:
+                    self._reload_model_on_cpu()
+                    assert self.model is not None
+                    raw = self.model.predict_entities(text, labels=query_labels)
+                except Exception as retry_exc:
+                    LOGGER.warning(
+                        "Failed to recover GLiNER on CPU after CUDA runtime failure (%s). Falling back to regex.",
+                        retry_exc,
+                    )
+                    return []
+            else:
+                if self.force_cuda and self.device == "cuda":
+                    raise RuntimeError(f"GLiNER CUDA inference failed: {exc}") from exc
+                LOGGER.warning("GLiNER inference failed on %s (%s). Falling back to regex.", self.device, exc)
+                return []
 
         spans: List[Dict[str, Any]] = []
         for item in raw:

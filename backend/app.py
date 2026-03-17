@@ -26,7 +26,14 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-flow = MaskedLLMFlow(ttl_seconds=int(os.getenv("DLP_MESSAGE_TTL_SECONDS", "1800")))
+_FLOW: MaskedLLMFlow | None = None
+
+
+def get_flow() -> MaskedLLMFlow:
+    global _FLOW
+    if _FLOW is None:
+        _FLOW = MaskedLLMFlow(ttl_seconds=int(os.getenv("DLP_MESSAGE_TTL_SECONDS", "1800")))
+    return _FLOW
 
 
 class AttachmentPayload(BaseModel):
@@ -40,6 +47,7 @@ class AttachmentPayload(BaseModel):
 class InspectRequest(BaseModel):
     text: str = Field(default="")
     attachments: List[AttachmentPayload] = Field(default_factory=list)
+    conversation_id: Optional[str] = Field(default=None)
     session_id: Optional[str] = Field(default=None)
 
 
@@ -55,10 +63,15 @@ class ChatDirectRequest(BaseModel):
     text: str = Field(default="")
     attachments: List[AttachmentPayload] = Field(default_factory=list)
     unmask_output: bool = Field(default=False)
+    conversation_id: Optional[str] = Field(default=None)
     session_id: Optional[str] = Field(default=None)
     model: str = Field(default=DEFAULT_MODEL)
     temperature: float = Field(default=0.2)
     max_tokens: int = Field(default=800)
+
+
+class ChatHistorySettingsUpdateRequest(BaseModel):
+    chat_retention_hours: int = Field(default=24, ge=1, le=24 * 365)
 
 
 def _model_to_dict(model: BaseModel) -> Dict[str, Any]:
@@ -93,6 +106,12 @@ def health() -> Dict[str, Any]:
         "outbound_llm_blocked": outbound_llm_blocked,
         "risk_block_threshold": risk_block_threshold,
         "prompt_attack_block_threshold": prompt_attack_block_threshold,
+        "force_cuda_configured": (os.getenv("DLP_FORCE_CUDA", "false") or "").strip().lower() in {
+            "1",
+            "true",
+            "yes",
+            "on",
+        },
         "default_models": {
             "openrouter": DEFAULT_MODEL,
             "google_ai_studio": GOOGLE_DEFAULT_MODEL,
@@ -100,13 +119,22 @@ def health() -> Dict[str, Any]:
     }
 
 
+@app.get("/api/runtime")
+def runtime_status() -> Dict[str, Any]:
+    try:
+        return get_flow().runtime_status()
+    except Exception as exc:  # pragma: no cover - defensive guard
+        raise HTTPException(status_code=500, detail=f"Runtime status failed: {exc}") from exc
+
+
 @app.post("/api/inspect")
 def inspect(request: InspectRequest) -> Dict[str, Any]:
     try:
         attachments = [_model_to_dict(item) for item in request.attachments]
-        return flow.inspect(
+        return get_flow().inspect(
             prompt_text=request.text,
             attachments=attachments,
+            conversation_id=request.conversation_id,
             session_id=request.session_id,
         )
     except ValueError as exc:
@@ -118,7 +146,7 @@ def inspect(request: InspectRequest) -> Dict[str, Any]:
 @app.post("/api/chat")
 def chat(request: ChatRequest) -> Dict[str, Any]:
     try:
-        return flow.chat(
+        return get_flow().chat(
             message_id=request.message_id,
             unmask_output=request.unmask_output,
             model=request.model,
@@ -133,14 +161,63 @@ def chat(request: ChatRequest) -> Dict[str, Any]:
         raise HTTPException(status_code=500, detail=f"Chat failed: {exc}") from exc
 
 
+@app.get("/api/conversations")
+def list_conversations() -> Dict[str, Any]:
+    try:
+        return {"conversations": get_flow().list_conversations()}
+    except Exception as exc:  # pragma: no cover - defensive guard
+        raise HTTPException(status_code=500, detail=f"Conversation list failed: {exc}") from exc
+
+
+@app.get("/api/conversations/{conversation_id}")
+def get_conversation(conversation_id: str) -> Dict[str, Any]:
+    try:
+        return get_flow().get_conversation(conversation_id)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except Exception as exc:  # pragma: no cover - defensive guard
+        raise HTTPException(status_code=500, detail=f"Conversation load failed: {exc}") from exc
+
+
+@app.delete("/api/conversations/{conversation_id}")
+def delete_conversation(conversation_id: str) -> Dict[str, Any]:
+    try:
+        return get_flow().delete_conversation(conversation_id)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except Exception as exc:  # pragma: no cover - defensive guard
+        raise HTTPException(status_code=500, detail=f"Conversation delete failed: {exc}") from exc
+
+
+@app.get("/api/settings/chat-history")
+def get_chat_history_settings() -> Dict[str, Any]:
+    try:
+        return get_flow().get_conversation_settings()
+    except Exception as exc:  # pragma: no cover - defensive guard
+        raise HTTPException(status_code=500, detail=f"Chat history settings failed: {exc}") from exc
+
+
+@app.put("/api/settings/chat-history")
+def update_chat_history_settings(request: ChatHistorySettingsUpdateRequest) -> Dict[str, Any]:
+    try:
+        return get_flow().update_conversation_settings(
+            chat_retention_hours=request.chat_retention_hours,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:  # pragma: no cover - defensive guard
+        raise HTTPException(status_code=500, detail=f"Chat history settings update failed: {exc}") from exc
+
+
 @app.post("/api/chat_direct")
 def chat_direct(request: ChatDirectRequest) -> Dict[str, Any]:
     try:
         attachments = [_model_to_dict(item) for item in request.attachments]
-        return flow.run_masked_llm(
+        return get_flow().run_masked_llm(
             prompt_text=request.text,
             attachments=attachments,
             unmask_output=request.unmask_output,
+            conversation_id=request.conversation_id,
             session_id=request.session_id,
             model=request.model,
             temperature=request.temperature,

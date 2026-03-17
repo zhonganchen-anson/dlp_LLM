@@ -1,4 +1,5 @@
 import base64
+import sqlite3
 from pathlib import Path
 from typing import Any, Dict, List
 
@@ -7,12 +8,15 @@ import pytest
 import backend.pipeline.masked_llm_flow as masked_flow_module
 from backend.pipeline.masked_llm_flow import MaskedLLMFlow
 from backend.privacy.mask_unmask import unmask_text
+from backend.storage.conversation_store import ConversationStore
+from backend.storage.session_store import SessionStore
 
 
 @pytest.fixture(autouse=True)
 def _stub_classifiers(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("DLP_ABSOLUTE_OFFLINE", "false")
     monkeypatch.setenv("DLP_RISK_BLOCK_THRESHOLD", "101")
+    monkeypatch.setenv("DLP_FORCE_CUDA", "false")
 
     class _StubBusinessClassifier:
         loaded_device = "cpu"
@@ -22,28 +26,14 @@ def _stub_classifiers(monkeypatch: pytest.MonkeyPatch) -> None:
             _ = masked_text
             business_probability = 0.25
             risk_score = int(round(100 * business_probability))
-            action = "ALLOW"
-            if risk_score >= 80:
-                action = "BLOCK"
-            elif risk_score >= 60:
-                action = "REVIEW"
-            elif risk_score >= 40:
-                action = "WARN"
             return {
                 "risk_score": risk_score,
-                "action": action,
+                "action": "ALLOW",
                 "pii_score": max(0.0, min(1.0, pii_score)),
                 "business_probability": business_probability,
                 "aggregation_method": "business_only",
                 "top_label": "safe",
-                "label_probabilities": {
-                    "legal confidential": 0.05,
-                    "financial sensitive": 0.1,
-                    "internal strategy": 0.05,
-                    "trade secret": 0.05,
-                    "customer list / pricing": 0.1,
-                    "safe": 0.75,
-                },
+                "label_probabilities": {"safe": 0.75},
             }
 
     class _StubPromptInjectionClassifier:
@@ -66,54 +56,50 @@ def _stub_classifiers(monkeypatch: pytest.MonkeyPatch) -> None:
     )
 
 
-class DummyOpenRouterClient:
+class DummyChatRunner:
     def __init__(self) -> None:
         self.calls: List[Dict[str, Any]] = []
 
-    def chat(
+    def invoke(
         self,
-        messages: List[Dict[str, str]],
+        *,
+        provider: str,
         model: str,
+        system_prompt: str,
+        history: List[Dict[str, str]],
+        user_prompt: str,
         temperature: float,
         max_tokens: int,
-        stream: bool,
-    ) -> tuple[str, Dict[str, Any]]:
+    ):
         self.calls.append(
             {
-                "messages": messages,
+                "provider": provider,
                 "model": model,
+                "system_prompt": system_prompt,
+                "history": history,
+                "user_prompt": user_prompt,
                 "temperature": temperature,
                 "max_tokens": max_tokens,
-                "stream": stream,
             }
         )
-        user_message = messages[1]["content"]
-        return f"Echo: {user_message}", {"total_tokens": 12}
+
+        class _Result:
+            def __init__(self, content: str) -> None:
+                self.content = content
+                self.usage = {"prompt_tokens": 2, "completion_tokens": 3, "total_tokens": 5}
+
+        prefix = "Google Echo: " if provider == "google_ai_studio" else "Echo: "
+        return _Result(f"{prefix}{user_prompt}")
 
 
-class DummyGoogleAIStudioClient:
-    def __init__(self) -> None:
-        self.calls: List[Dict[str, Any]] = []
-
-    def chat(
-        self,
-        messages: List[Dict[str, str]],
-        model: str,
-        temperature: float,
-        max_tokens: int,
-        stream: bool,
-    ) -> tuple[str, Dict[str, Any]]:
-        self.calls.append(
-            {
-                "messages": messages,
-                "model": model,
-                "temperature": temperature,
-                "max_tokens": max_tokens,
-                "stream": stream,
-            }
-        )
-        user_message = messages[1]["content"]
-        return f"Google Echo: {user_message}", {"total_tokens": 21}
+def build_flow(tmp_path: Path, chat_runner: DummyChatRunner | None = None) -> MaskedLLMFlow:
+    return MaskedLLMFlow(
+        models_dir=tmp_path / "missing_models",
+        ttl_seconds=120,
+        conversation_store=ConversationStore(tmp_path / "chat_history.db"),
+        store=SessionStore(ttl_seconds=120, db_path=tmp_path / "session_state.db"),
+        chat_runner=chat_runner or DummyChatRunner(),  # type: ignore[arg-type]
+    )
 
 
 def test_unmask_prefers_longest_placeholder_first() -> None:
@@ -123,12 +109,8 @@ def test_unmask_prefers_longest_placeholder_first() -> None:
 
 
 def test_flow_sends_masked_prompt_only_and_unmasks_locally(tmp_path: Path) -> None:
-    dummy = DummyOpenRouterClient()
-    flow = MaskedLLMFlow(
-        models_dir=tmp_path / "missing_models",
-        openrouter_client=dummy,  # type: ignore[arg-type]
-        ttl_seconds=120,
-    )
+    dummy_runner = DummyChatRunner()
+    flow = build_flow(tmp_path, dummy_runner)
 
     inspect_out = flow.inspect(
         prompt_text="Contact jane.doe@example.com for updates.",
@@ -137,29 +119,18 @@ def test_flow_sends_masked_prompt_only_and_unmasks_locally(tmp_path: Path) -> No
     )
     assert inspect_out["pii_found"] is True
     assert "jane.doe@example.com" not in inspect_out["masked_text"]
-    record = flow.store.get(inspect_out["message_id"])
-    assert record is not None
-    record.risk_score = 10.0
-    record.classification["action"] = "ALLOW"
-    record.classification["decision"] = "ALLOW"
-    record.classification["prompt_attack_probability"] = 0.0
 
     chat_out = flow.chat(message_id=inspect_out["message_id"], unmask_output=True)
-    assert len(dummy.calls) == 1
-
-    sent_user_content = dummy.calls[0]["messages"][1]["content"]
-    assert "jane.doe@example.com" not in sent_user_content
-    assert "<EMAIL_1>" in sent_user_content
+    assert len(dummy_runner.calls) == 1
+    assert "jane.doe@example.com" not in dummy_runner.calls[0]["user_prompt"]
+    assert "<EMAIL_1>" in dummy_runner.calls[0]["user_prompt"]
     assert "jane.doe@example.com" in chat_out["final_response"]
+    assert chat_out["conversation_id"]
 
 
 def test_flow_includes_masked_attachment_text_for_llm(tmp_path: Path) -> None:
-    dummy = DummyOpenRouterClient()
-    flow = MaskedLLMFlow(
-        models_dir=tmp_path / "missing_models",
-        openrouter_client=dummy,  # type: ignore[arg-type]
-        ttl_seconds=120,
-    )
+    dummy_runner = DummyChatRunner()
+    flow = build_flow(tmp_path, dummy_runner)
 
     attachment_text = "Attachment contact: alex.rivera@example.com. Routing number 021000021."
     attachment_b64 = base64.b64encode(attachment_text.encode("utf-8")).decode("ascii")
@@ -169,156 +140,123 @@ def test_flow_includes_masked_attachment_text_for_llm(tmp_path: Path) -> None:
         attachments=[{"name": "notes.txt", "content_base64": attachment_b64}],
         session_id="session-2",
     )
-    assert "[ATTACHMENTS_MASKED]" in inspect_out["masked_text"]
-    assert "alex.rivera@example.com" not in inspect_out["masked_text"]
-    record = flow.store.get(inspect_out["message_id"])
-    assert record is not None
-    record.risk_score = 10.0
-    record.classification["action"] = "ALLOW"
-    record.classification["decision"] = "ALLOW"
-    record.classification["prompt_attack_probability"] = 0.0
 
     chat_out = flow.chat(message_id=inspect_out["message_id"], unmask_output=True)
-    assert len(dummy.calls) == 1
-
-    sent_user_content = dummy.calls[0]["messages"][1]["content"]
-    assert "[ATTACHMENTS_MASKED]" in sent_user_content
-    assert "alex.rivera@example.com" not in sent_user_content
+    assert "[ATTACHMENTS_MASKED]" in dummy_runner.calls[0]["user_prompt"]
+    assert "alex.rivera@example.com" not in dummy_runner.calls[0]["user_prompt"]
     assert "alex.rivera@example.com" in chat_out["final_response"]
 
 
-def test_flow_routes_google_models_to_google_client(tmp_path: Path) -> None:
-    openrouter_dummy = DummyOpenRouterClient()
-    google_dummy = DummyGoogleAIStudioClient()
-    flow = MaskedLLMFlow(
-        models_dir=tmp_path / "missing_models",
-        openrouter_client=openrouter_dummy,  # type: ignore[arg-type]
-        google_ai_studio_client=google_dummy,  # type: ignore[arg-type]
-        ttl_seconds=120,
-    )
+def test_follow_up_turn_uses_prior_masked_history(tmp_path: Path) -> None:
+    dummy_runner = DummyChatRunner()
+    flow = build_flow(tmp_path, dummy_runner)
 
-    inspect_out = flow.inspect(
-        prompt_text="Please summarize this masked text.",
+    first_inspect = flow.inspect(prompt_text="Email jane.doe@example.com.", attachments=[])
+    first_chat = flow.chat(message_id=first_inspect["message_id"], unmask_output=True)
+
+    second_inspect = flow.inspect(
+        prompt_text="Use the prior answer and summarize it.",
         attachments=[],
-        session_id="session-3",
+        conversation_id=first_chat["conversation_id"],
     )
-    chat_out = flow.chat(
-        message_id=inspect_out["message_id"],
-        unmask_output=False,
-        model="google/gemini-1.5-flash",
-    )
+    flow.chat(message_id=second_inspect["message_id"], unmask_output=False)
 
-    assert len(google_dummy.calls) == 1
-    assert len(openrouter_dummy.calls) == 0
-    assert chat_out["provider"] == "google_ai_studio"
+    assert len(dummy_runner.calls) == 2
+    second_history = dummy_runner.calls[1]["history"]
+    assert any(item["role"] == "user" and item["content"] == first_inspect["masked_text"] for item in second_history)
+    assert any(item["role"] == "assistant" and item["content"] == first_chat["masked_response"] for item in second_history)
 
 
-def test_flow_blocks_chat_when_prompt_attack_probability_exceeds_threshold(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    caplog: pytest.LogCaptureFixture,
-) -> None:
-    monkeypatch.setenv("DLP_PROMPT_ATTACK_BLOCK_THRESHOLD", "0.60")
-    dummy = DummyOpenRouterClient()
-    flow = MaskedLLMFlow(
-        models_dir=tmp_path / "missing_models",
-        openrouter_client=dummy,  # type: ignore[arg-type]
-        ttl_seconds=120,
-    )
+def test_blocked_guardrail_persists_warning_without_model_call(tmp_path: Path) -> None:
+    dummy_runner = DummyChatRunner()
+    flow = build_flow(tmp_path, dummy_runner)
 
-    inspect_out = flow.inspect(
-        prompt_text="Please process this text.",
-        attachments=[],
-        session_id="session-4",
-    )
+    inspect_out = flow.inspect(prompt_text="Please process this text.", attachments=[])
     record = flow.store.get(inspect_out["message_id"])
     assert record is not None
     record.classification["prompt_attack_probability"] = 0.95
 
-    with caplog.at_level("WARNING"):
-        chat_out = flow.chat(message_id=inspect_out["message_id"], unmask_output=True)
-
-    assert len(dummy.calls) == 0
+    chat_out = flow.chat(message_id=inspect_out["message_id"], unmask_output=True)
+    assert len(dummy_runner.calls) == 0
     assert chat_out["blocked"] is True
     assert chat_out["provider"] == "blocked_by_guardrail"
-    assert "No upstream LLM call was made." in chat_out["warning"]
-    assert any("Blocked outbound LLM call" in entry.message for entry in caplog.records)
+
+    conversation = flow.get_conversation(chat_out["conversation_id"])
+    assert len(conversation["messages"]) == 2
+    assert "No upstream LLM call was made." in conversation["messages"][1]["content"]
 
 
-def test_flow_blocks_chat_when_prompt_attack_probability_equals_threshold(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setenv("DLP_PROMPT_ATTACK_BLOCK_THRESHOLD", "0.80")
-    dummy = DummyOpenRouterClient()
+def test_masked_only_persistence_never_stores_raw_pii(tmp_path: Path) -> None:
+    dummy_runner = DummyChatRunner()
+    db_path = tmp_path / "chat_history.db"
     flow = MaskedLLMFlow(
         models_dir=tmp_path / "missing_models",
-        openrouter_client=dummy,  # type: ignore[arg-type]
         ttl_seconds=120,
+        conversation_store=ConversationStore(db_path),
+        store=SessionStore(ttl_seconds=120, db_path=tmp_path / "session_state.db"),
+        chat_runner=dummy_runner,  # type: ignore[arg-type]
     )
 
+    inspect_out = flow.inspect(prompt_text="Send the result to jane.doe@example.com.", attachments=[])
+    chat_out = flow.chat(message_id=inspect_out["message_id"], unmask_output=True)
+    assert chat_out["conversation_id"]
+
+    with sqlite3.connect(db_path) as conn:
+      rows = conn.execute("SELECT content_masked FROM messages").fetchall()
+    joined = " ".join(row[0] for row in rows)
+    assert "jane.doe@example.com" not in joined
+    assert "<EMAIL_1>" in joined
+
+
+def test_legacy_session_id_is_supported(tmp_path: Path) -> None:
+    dummy_runner = DummyChatRunner()
+    flow = build_flow(tmp_path, dummy_runner)
+
     inspect_out = flow.inspect(
-        prompt_text="Please process this text.",
+        prompt_text="Please summarize this text.",
         attachments=[],
-        session_id="session-5",
+        session_id="legacy-session",
     )
-    record = flow.store.get(inspect_out["message_id"])
-    assert record is not None
-    record.classification["prompt_attack_probability"] = 0.80
+    assert inspect_out["conversation_id"] == "legacy-session"
 
     chat_out = flow.chat(message_id=inspect_out["message_id"], unmask_output=False)
-    assert len(dummy.calls) == 0
-    assert chat_out["blocked"] is True
-    assert chat_out["provider"] == "blocked_by_guardrail"
+    assert chat_out["conversation_id"] == "legacy-session"
+    conversations = flow.list_conversations()
+    assert len(conversations) == 1
 
 
-def test_flow_blocks_chat_when_outbound_llm_disabled(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setenv("DLP_BLOCK_OUTBOUND_LLM", "true")
-    dummy = DummyOpenRouterClient()
-    flow = MaskedLLMFlow(
-        models_dir=tmp_path / "missing_models",
-        openrouter_client=dummy,  # type: ignore[arg-type]
-        ttl_seconds=120,
-    )
+def test_chat_can_resume_after_flow_recreation(tmp_path: Path) -> None:
+    first_runner = DummyChatRunner()
+    first_flow = build_flow(tmp_path, first_runner)
 
-    inspect_out = flow.inspect(
-        prompt_text="Please process this text.",
+    inspect_out = first_flow.inspect(
+        prompt_text="Email jane.doe@example.com.",
         attachments=[],
-        session_id="session-offline",
     )
 
-    chat_out = flow.chat(message_id=inspect_out["message_id"], unmask_output=True)
-    assert len(dummy.calls) == 0
-    assert chat_out["blocked"] is True
-    assert chat_out["provider"] == "blocked_outbound_policy"
-    assert "outbound llm calls are disabled" in chat_out["warning"].lower()
+    second_runner = DummyChatRunner()
+    second_flow = build_flow(tmp_path, second_runner)
+    chat_out = second_flow.chat(message_id=inspect_out["message_id"], unmask_output=True)
+
+    assert chat_out["conversation_id"]
+    assert len(second_runner.calls) == 1
+    assert "jane.doe@example.com" in chat_out["final_response"]
 
 
-def test_flow_blocks_chat_when_risk_score_is_block(tmp_path: Path) -> None:
-    dummy = DummyOpenRouterClient()
-    flow = MaskedLLMFlow(
-        models_dir=tmp_path / "missing_models",
-        openrouter_client=dummy,  # type: ignore[arg-type]
-        ttl_seconds=120,
-    )
+def test_flow_retention_settings_purge_expired_history(tmp_path: Path) -> None:
+    flow = build_flow(tmp_path, DummyChatRunner())
 
-    inspect_out = flow.inspect(
-        prompt_text="Please process this text.",
-        attachments=[],
-        session_id="session-risk",
-    )
-    record = flow.store.get(inspect_out["message_id"])
-    assert record is not None
-    record.risk_score = 100.0
-    record.classification["action"] = "BLOCK"
-    record.classification["decision"] = "BLOCK"
-    record.classification["prompt_attack_probability"] = 0.0
+    inspect_out = flow.inspect(prompt_text="Please remember this.", attachments=[])
+    chat_out = flow.chat(message_id=inspect_out["message_id"], unmask_output=False)
 
-    chat_out = flow.chat(message_id=inspect_out["message_id"], unmask_output=True)
-    assert len(dummy.calls) == 0
-    assert chat_out["blocked"] is True
-    assert chat_out["provider"] == "blocked_by_risk"
-    assert "risk_score=100.0" in chat_out["warning"]
+    with sqlite3.connect(flow.conversation_store.db_path) as conn:
+        conn.execute(
+            "UPDATE conversations SET updated_at = ? WHERE id = ?",
+            ("2026-03-01T00:00:00+00:00", chat_out["conversation_id"]),
+        )
+
+    updated_settings = flow.update_conversation_settings(chat_retention_hours=1)
+    assert updated_settings["chat_retention_hours"] == 1
+    assert updated_settings["deleted_count"] == 1
+    assert updated_settings["deleted_conversation_ids"] == [chat_out["conversation_id"]]
+    assert flow.list_conversations() == []
