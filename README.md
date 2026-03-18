@@ -4,7 +4,7 @@ This repo now provides a full masked-chat workflow with:
 
 - a Python DLP pipeline for extraction, masking, and risk scoring
 - a FastAPI backend that persists masked chat threads in SQLite
-- a React UI with `New Chat` plus sidebar history
+- a React UI with `New Chat`, sidebar history, and a protected admin panel
 - a LangChain-backed conversation pipeline for multi-turn provider calls
 
 The browser never talks to model providers directly and never receives provider API keys.
@@ -16,6 +16,8 @@ The browser never talks to model providers directly and never receives provider 
 - Saved conversations appear in the left sidebar under `New Chat`.
 - Only masked history is persisted. Reopened threads show placeholders instead of raw sensitive values.
 - Provider calls now run through LangChain while keeping the existing masking and guardrail checks.
+- Admins can sign in to update chat retention, enabled PII labels, prompt-injection thresholds, business thresholds,
+  combined risk thresholds, and outbound LLM access without restarting the backend.
 
 ## Security Model
 
@@ -34,6 +36,8 @@ Guardrails still block upstream model calls when:
 - `prompt_attack_probability >= DLP_PROMPT_ATTACK_BLOCK_THRESHOLD`
 
 Blocked outcomes are also saved into conversation history as masked warning turns.
+
+Admin-edited runtime settings are stored in SQLite and take precedence over YAML and env defaults after the first save.
 
 ## Project Layout
 
@@ -83,6 +87,9 @@ GOOGLE_AI_STUDIO_API_KEY=your_key_here
 # OPENROUTER_HTTP_REFERER=http://localhost:3000
 # OPENROUTER_APP_TITLE=PII Prompt Inspector
 # DLP_CHAT_DB_PATH=data/chat_history.db
+# DLP_ADMIN_SESSION_SECRET=change-me
+# DLP_ADMIN_AUTH_PATH=configs/admin_auth.yml
+# DLP_CORS_ALLOW_ORIGINS=http://localhost:3000,http://127.0.0.1:3000
 # DLP_PROMPT_ATTACK_BLOCK_THRESHOLD=0.80
 # DLP_RISK_BLOCK_THRESHOLD=80
 # DLP_BLOCK_OUTBOUND_LLM=false
@@ -92,7 +99,15 @@ GOOGLE_AI_STUDIO_API_KEY=your_key_here
 Important runtime paths:
 
 - conversation database: `data/chat_history.db`
+- admin auth config: `configs/admin_auth.yml`
 - optional masked debug dumps: `backend/storage/messages/`
+
+Admin auth notes:
+
+- emails are matched case-insensitively
+- passwords are matched case-sensitively
+- if `DLP_ADMIN_SESSION_SECRET` is missing, the backend creates a temporary dev secret at startup and admin sessions reset on restart
+- `DLP_CORS_ALLOW_ORIGINS` must be set when the frontend calls the backend directly with cookies; local Vite proxy setups can usually keep the default
 
 ## Run
 
@@ -111,6 +126,65 @@ npm run dev
 
 Open `http://localhost:3000`.
 
+## Admin Panel
+
+The UI now includes a separate `Admin` view protected by backend session auth. Protected settings include:
+
+- chat history auto-delete retention
+- enabled GLiNER/regex mask labels
+- prompt injection label threshold
+- prompt attack block threshold
+- business warn, review, and block thresholds
+- combined warn, review, and block thresholds
+- outbound LLM enable or disable
+
+Changes are applied immediately and persisted in SQLite.
+
+### Admin Auth File
+
+Admin accounts live in `configs/admin_auth.yml`:
+
+```yaml
+admins:
+  - email: your.admin@example.com
+    password_hash: pbkdf2_sha256$...
+    active: true
+```
+
+Rules:
+
+- `email` is case-insensitive at login time
+- `password_hash` is required and stores a PBKDF2-SHA256 hash
+- `active: false` disables an account without deleting it
+
+### Modify Admin Accounts
+
+Generate a password hash:
+
+```bash
+python scripts/hash_admin_password.py "NewStrongPassword"
+```
+
+Or run without an argument to enter the password securely:
+
+```bash
+python scripts/hash_admin_password.py
+```
+
+Common account changes:
+
+1. Add an admin:
+   Copy an existing item in `configs/admin_auth.yml`, set a new `email`, paste a new `password_hash`, and keep `active: true`.
+2. Change a password:
+   Generate a fresh hash and replace only `password_hash` for that admin entry.
+3. Disable an admin:
+   Change `active: true` to `active: false`.
+4. Delete an admin:
+   Remove the entire item from the `admins` list.
+
+After editing `configs/admin_auth.yml`, new sign-ins use the updated credentials immediately. Disabling or removing an
+account also invalidates that admin session on the next protected request.
+
 ## API
 
 ### Existing routes
@@ -124,6 +198,20 @@ Open `http://localhost:3000`.
 
 - `GET /api/conversations`
 - `GET /api/conversations/{conversation_id}`
+- `DELETE /api/conversations/{conversation_id}`
+
+### Admin routes
+
+- `GET /api/admin/session`
+- `POST /api/admin/login`
+- `POST /api/admin/logout`
+- `GET /api/admin/settings`
+- `PUT /api/admin/settings`
+
+### Protected legacy settings route
+
+- `GET /api/settings/chat-history`
+- `PUT /api/settings/chat-history`
 
 ### `POST /api/inspect`
 
@@ -175,6 +263,28 @@ Returns conversation summaries for the sidebar:
 ### `GET /api/conversations/{conversation_id}`
 
 Returns the full saved masked transcript for a single conversation.
+
+### `GET /api/admin/settings`
+
+Returns:
+
+- `session`
+- `settings`
+- `metadata`
+- `deleted_count`
+- `deleted_conversation_ids`
+
+### `PUT /api/admin/settings`
+
+Accepts:
+
+- `chat_retention_hours`
+- `enabled_pii_labels`
+- `prompt_injection_label_threshold`
+- `prompt_attack_block_threshold`
+- `business_thresholds`
+- `combined_thresholds`
+- `outbound_llm_enabled`
 
 ## LangChain Integration
 

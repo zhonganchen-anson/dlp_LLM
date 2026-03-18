@@ -27,6 +27,11 @@ DEFAULT_CANDIDATE_LABELS: tuple[str, ...] = (
 )
 SAFE_LABEL = "safe"
 MAX_TOKENS = 512
+DEFAULT_ACTION_THRESHOLDS: Dict[str, int] = {
+    "warn": 40,
+    "review": 60,
+    "block": 80,
+}
 
 
 def _is_retryable_model_runtime_error(exc: Exception) -> bool:
@@ -46,12 +51,34 @@ def _clamp100(value: float) -> float:
     return max(0.0, min(100.0, float(value)))
 
 
-def _action_from_risk_score(risk_score: int) -> str:
-    if risk_score >= 80:
+def _normalize_action_thresholds(thresholds: Mapping[str, Any] | None = None) -> Dict[str, int]:
+    merged: Dict[str, Any] = dict(DEFAULT_ACTION_THRESHOLDS)
+    if thresholds is not None:
+        merged.update(thresholds)
+    try:
+        warn = int(merged["warn"])
+        review = int(merged["review"])
+        block = int(merged["block"])
+    except (KeyError, TypeError, ValueError) as exc:
+        raise ValueError("Thresholds must define integer warn, review, and block values.") from exc
+    if warn < 0 or review < 0 or block < 0 or block > 100:
+        raise ValueError("Thresholds must be between 0 and 100.")
+    if not (warn < review < block):
+        raise ValueError("Thresholds must satisfy warn < review < block.")
+    return {
+        "warn": warn,
+        "review": review,
+        "block": block,
+    }
+
+
+def _action_from_risk_score(risk_score: int, thresholds: Mapping[str, Any] | None = None) -> str:
+    normalized = _normalize_action_thresholds(thresholds)
+    if risk_score >= normalized["block"]:
         return "BLOCK"
-    if risk_score >= 60:
+    if risk_score >= normalized["review"]:
         return "REVIEW"
-    if risk_score >= 40:
+    if risk_score >= normalized["warn"]:
         return "WARN"
     return "ALLOW"
 
@@ -264,7 +291,12 @@ class BusinessSensitiveClassifier:
             ordered[str(label)] = _clamp01(float(score))
         return dict(ordered)
 
-    def analyze_text(self, masked_text: str, pii_score: float) -> Dict[str, object]:
+    def analyze_text(
+        self,
+        masked_text: str,
+        pii_score: float,
+        thresholds: Mapping[str, Any] | None = None,
+    ) -> Dict[str, object]:
         """Analyze masked text using business-sensitivity risk only."""
         pii = _clamp01(pii_score)
         label_probabilities = self.predict_label_probabilities(masked_text)
@@ -283,7 +315,7 @@ class BusinessSensitiveClassifier:
         # Final risk is based on business sensitivity probability.
         risk_value = 100.0 * biz_prob
         risk_score = int(round(_clamp100(risk_value)))
-        action = _action_from_risk_score(risk_score)
+        action = _action_from_risk_score(risk_score, thresholds)
 
         return {
             "risk_score": risk_score,
@@ -363,14 +395,22 @@ def build_local_classifier(
     return classifier
 
 
-def analyze_text(masked_text: str, pii_score: float) -> Dict[str, object]:
+def analyze_text(
+    masked_text: str,
+    pii_score: float,
+    thresholds: Mapping[str, Any] | None = None,
+) -> Dict[str, object]:
     """Analyze masked text using default classifier instance."""
-    return get_default_classifier().analyze_text(masked_text=masked_text, pii_score=pii_score)
+    return get_default_classifier().analyze_text(
+        masked_text=masked_text,
+        pii_score=pii_score,
+        thresholds=thresholds,
+    )
 
 
-def risk_action_for_score(risk_score: int) -> str:
+def risk_action_for_score(risk_score: int, thresholds: Mapping[str, Any] | None = None) -> str:
     """Expose action mapping for tests and reuse."""
-    return _action_from_risk_score(risk_score)
+    return _action_from_risk_score(risk_score, thresholds)
 
 
 def compute_business_probability(

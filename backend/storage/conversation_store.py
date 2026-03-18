@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import sqlite3
 import uuid
+from copy import deepcopy
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional
@@ -141,17 +142,44 @@ class ConversationStore:
                 ("chat_retention_hours", _serialize_json(DEFAULT_CHAT_RETENTION_HOURS), now),
             )
 
-    def get_chat_retention_hours(self) -> int:
+    def get_json_setting(self, key: str, default: Any = None) -> tuple[Any, str | None]:
         with self._connect() as conn:
             row = conn.execute(
                 """
-                SELECT value_json
+                SELECT value_json, updated_at
                 FROM app_settings
                 WHERE key = ?
                 """,
-                ("chat_retention_hours",),
+                (key,),
             ).fetchone()
-        raw_value = _deserialize_json(row["value_json"], DEFAULT_CHAT_RETENTION_HOURS) if row else DEFAULT_CHAT_RETENTION_HOURS
+        if row is None:
+            return deepcopy(default), None
+        return _deserialize_json(row["value_json"], deepcopy(default)), row["updated_at"]
+
+    def set_json_setting(self, key: str, value: Any) -> str:
+        updated_at = _utc_now()
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO app_settings (key, value_json, updated_at)
+                VALUES (?, ?, ?)
+                ON CONFLICT(key) DO UPDATE SET
+                    value_json = excluded.value_json,
+                    updated_at = excluded.updated_at
+                """,
+                (key, _serialize_json(value), updated_at),
+            )
+        return updated_at
+
+    def ensure_json_setting(self, key: str, default: Any) -> tuple[Any, str]:
+        value, updated_at = self.get_json_setting(key, default)
+        if updated_at is not None:
+            return value, updated_at
+        updated_at = self.set_json_setting(key, default)
+        return deepcopy(default), updated_at
+
+    def get_chat_retention_hours(self) -> int:
+        raw_value, _ = self.get_json_setting("chat_retention_hours", DEFAULT_CHAT_RETENTION_HOURS)
         return _normalize_retention_hours(raw_value)
 
     def get_settings(self) -> Dict[str, Any]:
@@ -163,18 +191,7 @@ class ConversationStore:
 
     def set_chat_retention_hours(self, hours: int) -> Dict[str, Any]:
         chat_retention_hours = _normalize_retention_hours(hours)
-        now = _utc_now()
-        with self._connect() as conn:
-            conn.execute(
-                """
-                INSERT INTO app_settings (key, value_json, updated_at)
-                VALUES (?, ?, ?)
-                ON CONFLICT(key) DO UPDATE SET
-                    value_json = excluded.value_json,
-                    updated_at = excluded.updated_at
-                """,
-                ("chat_retention_hours", _serialize_json(chat_retention_hours), now),
-            )
+        self.set_json_setting("chat_retention_hours", chat_retention_hours)
         return self.get_settings()
 
     def purge_expired_conversations(self) -> Dict[str, Any]:
