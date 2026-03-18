@@ -5,26 +5,32 @@ import App from './App';
 import * as api from './api';
 
 vi.mock('./api', () => ({
+  adminLogin: vi.fn(),
+  adminLogout: vi.fn(),
   chat: vi.fn(),
   deleteConversation: vi.fn(),
-  getChatHistorySettings: vi.fn(),
+  getAdminSession: vi.fn(),
+  getAdminSettings: vi.fn(),
   getConversation: vi.fn(),
   getRuntimeStatus: vi.fn(),
   health: vi.fn(),
   inspect: vi.fn(),
   listConversations: vi.fn(),
-  updateChatHistorySettings: vi.fn(),
+  updateAdminSettings: vi.fn(),
 }));
 
 const mockedHealth = vi.mocked(api.health);
 const mockedListConversations = vi.mocked(api.listConversations);
 const mockedDeleteConversation = vi.mocked(api.deleteConversation);
-const mockedGetChatHistorySettings = vi.mocked(api.getChatHistorySettings);
 const mockedGetConversation = vi.mocked(api.getConversation);
 const mockedGetRuntimeStatus = vi.mocked(api.getRuntimeStatus);
 const mockedInspect = vi.mocked(api.inspect);
 const mockedChat = vi.mocked(api.chat);
-const mockedUpdateChatHistorySettings = vi.mocked(api.updateChatHistorySettings);
+const mockedGetAdminSession = vi.mocked(api.getAdminSession);
+const mockedAdminLogin = vi.mocked(api.adminLogin);
+const mockedAdminLogout = vi.mocked(api.adminLogout);
+const mockedGetAdminSettings = vi.mocked(api.getAdminSettings);
+const mockedUpdateAdminSettings = vi.mocked(api.updateAdminSettings);
 
 const HEALTH_PAYLOAD = {
   ok: true,
@@ -33,6 +39,10 @@ const HEALTH_PAYLOAD = {
   outbound_llm_blocked: false,
   risk_block_threshold: 80,
   prompt_attack_block_threshold: 0.8,
+  prompt_injection_label_threshold: 0.5,
+  business_thresholds: { warn: 40, review: 60, block: 80 },
+  combined_thresholds: { warn: 40, review: 60, block: 80 },
+  enabled_pii_labels: ['PERSON', 'EMAIL'],
 };
 
 const RUNTIME_PAYLOAD = {
@@ -48,24 +58,74 @@ const RUNTIME_PAYLOAD = {
     pending_messages: 0,
     db_path: 'data/session_state.db',
   },
+  admin_settings: {
+    chat_retention_hours: 24,
+    enabled_pii_labels: ['PERSON', 'EMAIL'],
+    prompt_injection_label_threshold: 0.5,
+    prompt_attack_block_threshold: 0.8,
+    business_thresholds: { warn: 40, review: 60, block: 80 },
+    combined_thresholds: { warn: 40, review: 60, block: 80 },
+    outbound_llm_enabled: true,
+  },
 };
+
+function buildAdminSettingsResponse(chatRetentionHours = 24) {
+  return {
+    session: { authenticated: true, email: 'anson.chen@datacm.com' },
+    settings: {
+      chat_retention_hours: chatRetentionHours,
+      enabled_pii_labels: ['PERSON', 'EMAIL'],
+      prompt_injection_label_threshold: 0.5,
+      prompt_attack_block_threshold: 0.8,
+      business_thresholds: { warn: 40, review: 60, block: 80 },
+      combined_thresholds: { warn: 40, review: 60, block: 80 },
+      outbound_llm_enabled: true,
+    },
+    metadata: {
+      allowed_pii_labels: ['PERSON', 'EMAIL', 'PHONE', 'ADDRESS'],
+      defaults: {
+        chat_retention_hours: 24,
+        enabled_pii_labels: ['PERSON', 'EMAIL'],
+        prompt_injection_label_threshold: 0.5,
+        prompt_attack_block_threshold: 0.8,
+        business_thresholds: { warn: 40, review: 60, block: 80 },
+        combined_thresholds: { warn: 40, review: 60, block: 80 },
+        outbound_llm_enabled: true,
+      },
+      bounds: {
+        chat_retention_hours: { min: 1, max: 8760, step: 1 },
+        prompt_injection_label_threshold: { min: 0, max: 1, step: 0.01 },
+        prompt_attack_block_threshold: { min: 0, max: 1, step: 0.01 },
+        business_thresholds: { min: 0, max: 100, step: 1 },
+        combined_thresholds: { min: 0, max: 100, step: 1 },
+      },
+      updated_at: {
+        chat_retention_hours: '2026-03-18T10:00:00Z',
+        runtime_settings: '2026-03-18T10:00:00Z',
+      },
+    },
+    deleted_count: 0,
+    deleted_conversation_ids: [],
+  };
+}
 
 beforeEach(() => {
   window.HTMLElement.prototype.scrollIntoView = vi.fn();
   mockedHealth.mockResolvedValue(HEALTH_PAYLOAD);
   mockedGetRuntimeStatus.mockResolvedValue(RUNTIME_PAYLOAD);
-  mockedGetChatHistorySettings.mockResolvedValue({
-    chat_retention_hours: 24,
-    default_chat_retention_hours: 24,
-    deleted_count: 0,
-    deleted_conversation_ids: [],
-  });
+  mockedGetAdminSession.mockResolvedValue({ authenticated: false, email: null });
+  mockedAdminLogin.mockResolvedValue({ authenticated: true, email: 'anson.chen@datacm.com' });
+  mockedAdminLogout.mockResolvedValue({ authenticated: false, email: null });
+  mockedGetAdminSettings.mockResolvedValue(buildAdminSettingsResponse());
+  mockedUpdateAdminSettings.mockImplementation(async (settings) => ({
+    ...buildAdminSettingsResponse(settings.chat_retention_hours),
+    settings,
+  }));
   mockedListConversations.mockResolvedValue([]);
   mockedDeleteConversation.mockReset();
   mockedGetConversation.mockReset();
   mockedInspect.mockReset();
   mockedChat.mockReset();
-  mockedUpdateChatHistorySettings.mockReset();
 });
 
 afterEach(() => {
@@ -186,22 +246,52 @@ describe('App', () => {
     expect(screen.getByText('NVIDIA RTX')).toBeTruthy();
   });
 
-  it('saves the auto-delete retention from the settings page', async () => {
-    mockedUpdateChatHistorySettings.mockResolvedValueOnce({
-      chat_retention_hours: 48,
-      default_chat_retention_hours: 24,
-      deleted_count: 0,
-      deleted_conversation_ids: [],
+  it('supports admin login from the admin panel', async () => {
+    render(<App />);
+
+    fireEvent.click(await screen.findByLabelText('Open admin'));
+    fireEvent.change(await screen.findByLabelText('Admin email'), {
+      target: { value: 'ANSON.CHEN@datacm.com' },
     });
+    fireEvent.change(screen.getByLabelText('Admin password'), {
+      target: { value: 'Ysxcherie1234' },
+    });
+    fireEvent.click(screen.getByText('Sign in to Admin'));
+
+    await waitFor(() =>
+      expect(mockedAdminLogin).toHaveBeenCalledWith('ANSON.CHEN@datacm.com', 'Ysxcherie1234'),
+    );
+    await waitFor(() => expect(mockedGetAdminSettings).toHaveBeenCalled());
+    await screen.findByText('Signed in as');
+    expect(screen.getByText('anson.chen@datacm.com')).toBeTruthy();
+  });
+
+  it('saves admin settings from the admin panel', async () => {
+    mockedGetAdminSession.mockResolvedValue({ authenticated: true, email: 'anson.chen@datacm.com' });
+    mockedGetAdminSettings.mockResolvedValue(buildAdminSettingsResponse());
+    mockedUpdateAdminSettings.mockResolvedValueOnce(buildAdminSettingsResponse(48));
 
     render(<App />);
 
-    fireEvent.click(await screen.findByLabelText('Open settings'));
-    fireEvent.change(await screen.findByLabelText('Auto delete hours'), { target: { value: '48' } });
-    fireEvent.click(screen.getByText('Save auto-delete rule'));
+    await waitFor(() => expect(mockedGetAdminSession).toHaveBeenCalled());
+    fireEvent.click(await screen.findByLabelText('Open admin'));
+    fireEvent.change(await screen.findByLabelText('Admin chat retention hours'), {
+      target: { value: '48' },
+    });
+    fireEvent.click(screen.getByText('Save admin settings'));
 
-    await waitFor(() => expect(mockedUpdateChatHistorySettings).toHaveBeenCalledWith(48));
-    await screen.findByText('Saved. Chats now auto-delete after 48 hours of inactivity.');
+    await waitFor(() =>
+      expect(mockedUpdateAdminSettings).toHaveBeenCalledWith({
+        chat_retention_hours: 48,
+        enabled_pii_labels: ['PERSON', 'EMAIL'],
+        prompt_injection_label_threshold: 0.5,
+        prompt_attack_block_threshold: 0.8,
+        business_thresholds: { warn: 40, review: 60, block: 80 },
+        combined_thresholds: { warn: 40, review: 60, block: 80 },
+        outbound_llm_enabled: true,
+      }),
+    );
+    await screen.findByText('Saved admin settings. Changes apply immediately.');
   });
 
   it('creates a new persisted conversation after the first confirmed send', async () => {

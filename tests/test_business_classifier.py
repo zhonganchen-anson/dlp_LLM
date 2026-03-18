@@ -89,6 +89,14 @@ def test_risk_action_thresholds() -> None:
     assert risk_action_for_score(39) == "ALLOW"
 
 
+def test_risk_action_thresholds_can_be_overridden() -> None:
+    thresholds = {"warn": 20, "review": 40, "block": 70}
+    assert risk_action_for_score(70, thresholds) == "BLOCK"
+    assert risk_action_for_score(69, thresholds) == "REVIEW"
+    assert risk_action_for_score(39, thresholds) == "WARN"
+    assert risk_action_for_score(19, thresholds) == "ALLOW"
+
+
 def test_business_classifier_retries_on_cpu_after_dtype_mismatch(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

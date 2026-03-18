@@ -13,6 +13,7 @@ import {
   Menu,
   Paperclip,
   Plus,
+  ShieldCheck,
   Settings,
   Shield,
   Trash2,
@@ -20,17 +21,22 @@ import {
   X,
 } from 'lucide-react';
 import {
+  adminLogin,
+  adminLogout,
   chat,
   deleteConversation,
-  getChatHistorySettings,
+  getAdminSession,
+  getAdminSettings,
   getConversation,
   getRuntimeStatus,
   health,
   inspect,
   listConversations,
-  updateChatHistorySettings,
+  updateAdminSettings,
+  type AdminSessionResponse,
+  type AdminSettings,
+  type AdminSettingsResponse,
   type ApiAttachment,
-  type ChatHistorySettings,
   type ChatResponse,
   type ConversationSummary,
   type HealthResponse,
@@ -65,10 +71,9 @@ type Message = {
   };
 };
 
-type AppView = 'chat' | 'settings';
+type AppView = 'chat' | 'settings' | 'admin';
 
 const DEFAULT_MODEL = 'meta-llama/llama-3.3-70b-instruct:free';
-const DEFAULT_CHAT_RETENTION_HOURS = 24;
 const MAX_CHAT_RETENTION_HOURS = 24 * 365;
 const ATTACHMENT_INLINE_MAX_BYTES = 5 * 1024 * 1024;
 const MODEL_OPTIONS = [
@@ -208,13 +213,19 @@ export default function App() {
   const [healthStatus, setHealthStatus] = useState<'loading' | 'ready' | 'error'>('loading');
   const [runtimeInfo, setRuntimeInfo] = useState<RuntimeStatusResponse | null>(null);
   const [runtimeStatus, setRuntimeStatus] = useState<'loading' | 'ready' | 'error'>('loading');
-  const [chatHistorySettings, setChatHistorySettings] = useState<ChatHistorySettings | null>(null);
-  const [isLoadingChatHistorySettings, setIsLoadingChatHistorySettings] = useState(true);
-  const [chatRetentionInput, setChatRetentionInput] = useState(String(DEFAULT_CHAT_RETENTION_HOURS));
-  const [isSavingChatHistorySettings, setIsSavingChatHistorySettings] = useState(false);
   const [settingsNotice, setSettingsNotice] = useState<string | null>(null);
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [deletingConversationId, setDeletingConversationId] = useState<string | null>(null);
+  const [adminSession, setAdminSession] = useState<AdminSessionResponse>({ authenticated: false, email: null });
+  const [, setAdminSessionStatus] = useState<'loading' | 'ready' | 'error'>('loading');
+  const [adminSettingsPayload, setAdminSettingsPayload] = useState<AdminSettingsResponse | null>(null);
+  const [adminDraft, setAdminDraft] = useState<AdminSettings | null>(null);
+  const [isLoadingAdminSettings, setIsLoadingAdminSettings] = useState(false);
+  const [isSavingAdminSettings, setIsSavingAdminSettings] = useState(false);
+  const [isAdminLoggingIn, setIsAdminLoggingIn] = useState(false);
+  const [isAdminLoggingOut, setIsAdminLoggingOut] = useState(false);
+  const [adminLoginEmail, setAdminLoginEmail] = useState('');
+  const [adminLoginPassword, setAdminLoginPassword] = useState('');
   const [model, setModel] = useState(DEFAULT_MODEL);
   const [temperature, setTemperature] = useState(0.2);
   const [maxTokens, setMaxTokens] = useState(800);
@@ -239,18 +250,20 @@ export default function App() {
       })
       .catch(() => setRuntimeStatus('error'));
 
+    void getAdminSession()
+      .then((payload) => {
+        setAdminSession(payload);
+        setAdminSessionStatus('ready');
+      })
+      .catch(() => setAdminSessionStatus('error'));
+
     void (async () => {
       try {
-        const settingsPayload = await getChatHistorySettings();
-        setChatHistorySettings(settingsPayload);
-        setChatRetentionInput(String(settingsPayload.chat_retention_hours));
-
         const conversations = await listConversations();
         setConversationSummaries(conversations);
       } catch (error) {
         setBannerError(error instanceof Error ? error.message : 'Failed to load saved chat history.');
       } finally {
-        setIsLoadingChatHistorySettings(false);
         setIsLoadingConversations(false);
       }
     })();
@@ -369,6 +382,51 @@ export default function App() {
     }
   };
 
+  const refreshHealthAndRuntime = async () => {
+    try {
+      const [nextHealth, nextRuntime] = await Promise.all([health(), getRuntimeStatus()]);
+      setHealthInfo(nextHealth);
+      setHealthStatus('ready');
+      setRuntimeInfo(nextRuntime);
+      setRuntimeStatus('ready');
+    } catch {
+      setHealthStatus('error');
+      setRuntimeStatus('error');
+    }
+  };
+
+  const handleAdminUnauthorized = (message: string) => {
+    setAdminSession({ authenticated: false, email: null });
+    setAdminSettingsPayload(null);
+    setAdminDraft(null);
+    setAdminLoginPassword('');
+    setActiveView('admin');
+    setBannerError(message);
+  };
+
+  const loadAdminSettingsState = async () => {
+    setIsLoadingAdminSettings(true);
+    try {
+      const payload = await getAdminSettings();
+      setAdminSession(payload.session);
+      setAdminSettingsPayload(payload);
+      setAdminDraft(payload.settings);
+      syncDeletedConversations(payload.deleted_conversation_ids ?? []);
+      if ((payload.deleted_count ?? 0) > 0) {
+        await refreshConversationList();
+      }
+    } catch (error) {
+      const detail = error instanceof Error ? error.message : 'Failed to load admin settings.';
+      if (detail.includes('Admin authentication required')) {
+        handleAdminUnauthorized('Admin session expired. Sign in again.');
+      } else {
+        setBannerError(detail);
+      }
+    } finally {
+      setIsLoadingAdminSettings(false);
+    }
+  };
+
   const openSettingsPage = () => {
     setActiveView('settings');
     setBannerError(null);
@@ -376,7 +434,17 @@ export default function App() {
     setConfirmDeleteId(null);
   };
 
-  const closeSettingsPage = () => {
+  const openAdminPage = () => {
+    setActiveView('admin');
+    setBannerError(null);
+    setSettingsNotice(null);
+    setConfirmDeleteId(null);
+    if (adminSession.authenticated) {
+      void loadAdminSettingsState();
+    }
+  };
+
+  const closeDetailPage = () => {
     setActiveView('chat');
     setSettingsNotice(null);
   };
@@ -398,31 +466,100 @@ export default function App() {
     }
   };
 
-  const handleSaveChatHistorySettings = async () => {
-    const parsed = Number(chatRetentionInput);
-    if (!Number.isInteger(parsed) || parsed < 1 || parsed > MAX_CHAT_RETENTION_HOURS) {
-      setBannerError(`Auto-delete time must be between 1 and ${MAX_CHAT_RETENTION_HOURS} hours.`);
+  const handleAdminLogin = async () => {
+    if (!adminLoginEmail.trim() || !adminLoginPassword) {
+      setBannerError('Enter the admin email and password.');
       return;
     }
-    setIsSavingChatHistorySettings(true);
+    setIsAdminLoggingIn(true);
     setBannerError(null);
     setSettingsNotice(null);
     try {
-      const payload = await updateChatHistorySettings(parsed);
-      setChatHistorySettings(payload);
-      setChatRetentionInput(String(payload.chat_retention_hours));
+      const payload = await adminLogin(adminLoginEmail, adminLoginPassword);
+      setAdminSession(payload);
+      setAdminSessionStatus('ready');
+      setAdminLoginPassword('');
+      setSettingsNotice(`Signed in as ${payload.email}.`);
+      await loadAdminSettingsState();
+    } catch (error) {
+      setBannerError(error instanceof Error ? error.message : 'Failed to sign in to admin.');
+    } finally {
+      setIsAdminLoggingIn(false);
+    }
+  };
+
+  const handleAdminLogout = async () => {
+    setIsAdminLoggingOut(true);
+    setBannerError(null);
+    try {
+      await adminLogout();
+      setAdminSession({ authenticated: false, email: null });
+      setAdminSettingsPayload(null);
+      setAdminDraft(null);
+      setAdminLoginPassword('');
+      setSettingsNotice('Admin session closed.');
+    } catch (error) {
+      setBannerError(error instanceof Error ? error.message : 'Failed to sign out.');
+    } finally {
+      setIsAdminLoggingOut(false);
+    }
+  };
+
+  const handleAdminSave = async () => {
+    if (!adminDraft) {
+      return;
+    }
+    setIsSavingAdminSettings(true);
+    setBannerError(null);
+    setSettingsNotice(null);
+    try {
+      const payload = await updateAdminSettings(adminDraft);
+      setAdminSession(payload.session);
+      setAdminSettingsPayload(payload);
+      setAdminDraft(payload.settings);
       syncDeletedConversations(payload.deleted_conversation_ids ?? []);
       await refreshConversationList();
+      await refreshHealthAndRuntime();
       setSettingsNotice(
         payload.deleted_count && payload.deleted_count > 0
-          ? `Saved. ${payload.deleted_count} expired conversation(s) were removed right away.`
-          : `Saved. Chats now auto-delete after ${formatRetentionLabel(payload.chat_retention_hours)} of inactivity.`,
+          ? `Saved admin settings. ${payload.deleted_count} expired conversation(s) were removed right away.`
+          : 'Saved admin settings. Changes apply immediately.',
       );
     } catch (error) {
-      setBannerError(error instanceof Error ? error.message : 'Failed to save chat history settings.');
+      const detail = error instanceof Error ? error.message : 'Failed to save admin settings.';
+      if (detail.includes('Admin authentication required')) {
+        handleAdminUnauthorized('Admin session expired. Sign in again.');
+      } else {
+        setBannerError(detail);
+      }
     } finally {
-      setIsSavingChatHistorySettings(false);
+      setIsSavingAdminSettings(false);
     }
+  };
+
+  const resetAdminDraft = () => {
+    if (!adminSettingsPayload) {
+      return;
+    }
+    setAdminDraft(adminSettingsPayload.settings);
+  };
+
+  const patchAdminThreshold = (
+    group: 'business_thresholds' | 'combined_thresholds',
+    key: 'warn' | 'review' | 'block',
+    value: number,
+  ) => {
+    setAdminDraft((prev) =>
+      prev
+        ? {
+            ...prev,
+            [group]: {
+              ...prev[group],
+              [key]: value,
+            },
+          }
+        : prev,
+    );
   };
 
   const handleSend = async () => {
@@ -527,13 +664,13 @@ export default function App() {
     (getProviderFromModel(model) === 'google_ai_studio'
       ? Boolean(healthInfo.google_ai_studio_key_present)
       : Boolean(healthInfo.openrouter_key_present));
-  const parsedChatRetention = Number(chatRetentionInput);
-  const chatRetentionIsValid =
-    Number.isInteger(parsedChatRetention) &&
-    parsedChatRetention >= 1 &&
-    parsedChatRetention <= MAX_CHAT_RETENTION_HOURS;
-  const currentChatRetentionHours = chatHistorySettings?.chat_retention_hours ?? DEFAULT_CHAT_RETENTION_HOURS;
-  const chatRetentionDirty = chatRetentionIsValid && parsedChatRetention !== currentChatRetentionHours;
+  const adminMetadata = adminSettingsPayload?.metadata ?? null;
+  const adminSettings = adminSettingsPayload?.settings ?? null;
+  const adminEmail = adminSession.email ?? null;
+  const adminBounds = adminMetadata?.bounds;
+  const adminDraftJson = adminDraft ? JSON.stringify(adminDraft) : '';
+  const adminSettingsJson = adminSettings ? JSON.stringify(adminSettings) : '';
+  const adminDirty = Boolean(adminDraft && adminSettings && adminDraftJson !== adminSettingsJson);
 
   const renderHistoryList = () => {
     if (isLoadingConversations) {
@@ -665,93 +802,21 @@ export default function App() {
     >
       <div className="space-y-2">
         <div className="inline-flex items-center gap-2 rounded-full border border-white/10 bg-white/5 px-3 py-1 text-xs uppercase tracking-[0.18em] text-gray-400">
-          <Clock3 className="h-3.5 w-3.5" />
+          <Settings className="h-3.5 w-3.5" />
           Settings
         </div>
-        <h1 className="text-3xl font-semibold text-white">Chat history controls</h1>
+        <h1 className="text-3xl font-semibold text-white">Model defaults</h1>
         <p className="max-w-2xl text-sm text-gray-400">
-          Choose how long masked chat history should stay available. Conversations older than the limit are removed
-          automatically based on their last activity time.
+          These defaults apply when a user confirms sending a masked prompt upstream. Admin-only controls live in the
+          separate Admin panel.
         </p>
       </div>
 
-      <div className="grid gap-4 lg:grid-cols-[1.2fr_0.8fr]">
-        <section className="rounded-3xl border border-white/10 bg-[#191919] p-6">
-          <div className="flex items-start justify-between gap-4">
-            <div>
-              <h2 className="text-lg font-semibold text-white">Auto-delete history</h2>
-              <p className="mt-1 text-sm text-gray-400">
-                Default retention is {chatHistorySettings?.default_chat_retention_hours ?? DEFAULT_CHAT_RETENTION_HOURS} hours.
-              </p>
-            </div>
-            <div className="rounded-full border border-emerald-500/20 bg-emerald-500/10 px-3 py-1 text-xs text-emerald-200">
-              Current: {formatRetentionLabel(currentChatRetentionHours)}
-            </div>
-          </div>
-
-          <div className="mt-6 grid gap-4 md:grid-cols-[minmax(0,220px)_1fr]">
-            <label className="flex flex-col gap-2 text-sm text-gray-300">
-              Delete chats after
-              <input
-                aria-label="Auto delete hours"
-                type="number"
-                min={1}
-                max={MAX_CHAT_RETENTION_HOURS}
-                step={1}
-                value={chatRetentionInput}
-                onChange={(event) => setChatRetentionInput(event.target.value)}
-                className="rounded-xl border border-white/10 bg-[#242424] px-3 py-3 text-base text-white outline-none ring-0 focus:border-emerald-500/40"
-              />
-            </label>
-            <div className="rounded-2xl border border-white/10 bg-[#202020] p-4 text-sm text-gray-300">
-              <div className="font-medium text-white">Retention behavior</div>
-              <div className="mt-2">
-                Chats older than the saved limit are deleted automatically the next time history is refreshed or settings are saved.
-              </div>
-              <div className="mt-2 text-gray-400">
-                Time is measured from the conversation&apos;s latest activity so active threads stay available longer.
-              </div>
-            </div>
-          </div>
-
-          {!chatRetentionIsValid && (
-            <div className="mt-4 rounded-xl border border-red-500/30 bg-red-500/10 px-4 py-3 text-sm text-red-200">
-              Enter a whole number between 1 and {MAX_CHAT_RETENTION_HOURS} hours.
-            </div>
-          )}
-
-          <div className="mt-6 flex flex-wrap items-center gap-3">
-            <button
-              onClick={() => {
-                void handleSaveChatHistorySettings();
-              }}
-              disabled={!chatRetentionDirty || isSavingChatHistorySettings || isLoadingChatHistorySettings}
-              className="rounded-xl bg-emerald-600 px-4 py-2.5 text-sm font-medium text-white hover:bg-emerald-500 disabled:opacity-50"
-            >
-              {isSavingChatHistorySettings ? (
-                <span className="inline-flex items-center gap-2">
-                  <Loader2 className="h-4 w-4 animate-spin" />
-                  Saving
-                </span>
-              ) : (
-                'Save auto-delete rule'
-              )}
-            </button>
-            <button
-              onClick={() =>
-                setChatRetentionInput(String(chatHistorySettings?.default_chat_retention_hours ?? DEFAULT_CHAT_RETENTION_HOURS))
-              }
-              className="rounded-xl border border-white/10 bg-white/5 px-4 py-2.5 text-sm text-gray-300 hover:bg-white/10"
-            >
-              Reset to 24h default
-            </button>
-          </div>
-        </section>
-
+      <div className="grid gap-4 lg:grid-cols-[1.1fr_0.9fr]">
         <section className="space-y-4 rounded-3xl border border-white/10 bg-[#191919] p-6">
           <div>
-            <h2 className="text-lg font-semibold text-white">Model defaults</h2>
-            <p className="mt-1 text-sm text-gray-400">These apply when you confirm a masked prompt send.</p>
+            <h2 className="text-lg font-semibold text-white">Provider defaults</h2>
+            <p className="mt-1 text-sm text-gray-400">Set the provider model and generation defaults for confirmed sends.</p>
           </div>
 
           <label className="flex flex-col gap-1 text-xs text-gray-400">
@@ -795,7 +860,366 @@ export default function App() {
             />
           </label>
         </section>
+
+        <section className="space-y-4 rounded-3xl border border-white/10 bg-[#191919] p-6">
+          <div>
+            <h2 className="text-lg font-semibold text-white">Access model</h2>
+            <p className="mt-1 text-sm text-gray-400">
+              Conversation retention, PII mask categories, and guardrail thresholds are now restricted to the Admin panel.
+            </p>
+          </div>
+          <div className="rounded-2xl border border-emerald-500/20 bg-emerald-500/10 p-4 text-sm text-emerald-100">
+            Open Admin to sign in with the configured admin email and password before changing protected runtime controls.
+          </div>
+        </section>
       </div>
+    </motion.div>
+  );
+
+  const renderAdminPage = () => (
+    <motion.div
+      key="admin-page"
+      initial={{ opacity: 0, y: 16 }}
+      animate={{ opacity: 1, y: 0 }}
+      exit={{ opacity: 0, y: -16 }}
+      transition={{ duration: 0.2, ease: 'easeOut' }}
+      className="mx-auto max-w-5xl space-y-6"
+    >
+      <div className="space-y-2">
+        <div className="inline-flex items-center gap-2 rounded-full border border-emerald-500/20 bg-emerald-500/10 px-3 py-1 text-xs uppercase tracking-[0.18em] text-emerald-200">
+          <ShieldCheck className="h-3.5 w-3.5" />
+          Admin Panel
+        </div>
+        <h1 className="text-3xl font-semibold text-white">Protected runtime controls</h1>
+        <p className="max-w-3xl text-sm text-gray-400">
+          Authentication, auto-delete history, GLiNER masking categories, and runtime guardrail thresholds are managed here
+          and applied immediately.
+        </p>
+      </div>
+
+      {!adminSession.authenticated ? (
+        <section className="mx-auto max-w-xl rounded-3xl border border-white/10 bg-[#191919] p-6">
+          <div className="mb-5">
+            <h2 className="text-lg font-semibold text-white">Admin sign-in</h2>
+            <p className="mt-1 text-sm text-gray-400">
+              Admin email matching is case-insensitive. Password matching is case-sensitive.
+            </p>
+          </div>
+          <div className="space-y-4">
+            <label className="flex flex-col gap-2 text-sm text-gray-300">
+              Email
+              <input
+                aria-label="Admin email"
+                value={adminLoginEmail}
+                onChange={(event) => setAdminLoginEmail(event.target.value)}
+                className="rounded-xl border border-white/10 bg-[#242424] px-3 py-3 text-base text-white outline-none focus:border-emerald-500/40"
+                autoComplete="username"
+              />
+            </label>
+            <label className="flex flex-col gap-2 text-sm text-gray-300">
+              Password
+              <input
+                aria-label="Admin password"
+                type="password"
+                value={adminLoginPassword}
+                onChange={(event) => setAdminLoginPassword(event.target.value)}
+                className="rounded-xl border border-white/10 bg-[#242424] px-3 py-3 text-base text-white outline-none focus:border-emerald-500/40"
+                autoComplete="current-password"
+              />
+            </label>
+            <button
+              onClick={() => {
+                void handleAdminLogin();
+              }}
+              disabled={isAdminLoggingIn}
+              className="rounded-xl bg-emerald-600 px-4 py-2.5 text-sm font-medium text-white hover:bg-emerald-500 disabled:opacity-50"
+            >
+              {isAdminLoggingIn ? (
+                <span className="inline-flex items-center gap-2">
+                  <Loader2 className="h-4 w-4 animate-spin" />
+                  Signing in
+                </span>
+              ) : (
+                'Sign in to Admin'
+              )}
+            </button>
+          </div>
+        </section>
+      ) : isLoadingAdminSettings ? (
+        <div className="mt-24 text-center text-gray-400">
+          <Loader2 className="mx-auto mb-3 h-8 w-8 animate-spin text-emerald-500" />
+          Loading admin settings...
+        </div>
+      ) : !adminDraft || !adminMetadata ? (
+        <section className="rounded-3xl border border-white/10 bg-[#191919] p-6 text-sm text-gray-300">
+          No admin settings available.
+        </section>
+      ) : (
+        <>
+          <div className="grid gap-4 lg:grid-cols-[1.05fr_0.95fr]">
+            <section className="rounded-3xl border border-white/10 bg-[#191919] p-6">
+              <div className="flex items-start justify-between gap-4">
+                <div>
+                  <h2 className="text-lg font-semibold text-white">Authentication</h2>
+                  <p className="mt-1 text-sm text-gray-400">This session is using backend-enforced admin access.</p>
+                </div>
+                <div className="rounded-full border border-emerald-500/20 bg-emerald-500/10 px-3 py-1 text-xs text-emerald-200">
+                  Authenticated
+                </div>
+              </div>
+              <div className="mt-5 rounded-2xl border border-white/10 bg-[#202020] p-4">
+                <div className="text-xs uppercase tracking-[0.18em] text-gray-500">Signed in as</div>
+                <div className="mt-2 text-sm text-white">{adminEmail}</div>
+              </div>
+              <div className="mt-5 flex flex-wrap gap-3">
+                <button
+                  onClick={() => {
+                    void handleAdminLogout();
+                  }}
+                  disabled={isAdminLoggingOut}
+                  className="rounded-xl border border-white/10 bg-white/5 px-4 py-2.5 text-sm text-gray-300 hover:bg-white/10 disabled:opacity-50"
+                >
+                  {isAdminLoggingOut ? (
+                    <span className="inline-flex items-center gap-2">
+                      <Loader2 className="h-4 w-4 animate-spin" />
+                      Signing out
+                    </span>
+                  ) : (
+                    'Sign out'
+                  )}
+                </button>
+              </div>
+            </section>
+
+            <section className="rounded-3xl border border-white/10 bg-[#191919] p-6">
+              <div className="flex items-start justify-between gap-4">
+                <div>
+                  <h2 className="text-lg font-semibold text-white">Auto-delete history</h2>
+                  <p className="mt-1 text-sm text-gray-400">Retention is measured from the latest activity on each conversation.</p>
+                </div>
+                <Clock3 className="mt-1 h-5 w-5 text-gray-500" />
+              </div>
+              <label className="mt-6 flex flex-col gap-2 text-sm text-gray-300">
+                Delete chats after
+                <input
+                  aria-label="Admin chat retention hours"
+                  type="number"
+                  min={adminBounds?.chat_retention_hours.min ?? 1}
+                  max={adminBounds?.chat_retention_hours.max ?? MAX_CHAT_RETENTION_HOURS}
+                  step={adminBounds?.chat_retention_hours.step ?? 1}
+                  value={adminDraft.chat_retention_hours}
+                  onChange={(event) =>
+                    setAdminDraft((prev) =>
+                      prev
+                        ? {
+                            ...prev,
+                            chat_retention_hours: Number(event.target.value),
+                          }
+                        : prev,
+                    )
+                  }
+                  className="rounded-xl border border-white/10 bg-[#242424] px-3 py-3 text-base text-white outline-none focus:border-emerald-500/40"
+                />
+              </label>
+              <div className="mt-3 text-sm text-gray-400">Current retention: {formatRetentionLabel(adminDraft.chat_retention_hours)}</div>
+            </section>
+          </div>
+
+          <section className="rounded-3xl border border-white/10 bg-[#191919] p-6">
+            <div className="flex items-start justify-between gap-4">
+              <div>
+                <h2 className="text-lg font-semibold text-white">PII mask categories</h2>
+                <p className="mt-1 text-sm text-gray-400">Choose which canonical GLiNER categories remain masked in both model and regex fallback modes.</p>
+              </div>
+              <div className="rounded-full border border-white/10 bg-white/5 px-3 py-1 text-xs text-gray-300">
+                {adminDraft.enabled_pii_labels.length} enabled
+              </div>
+            </div>
+            <div className="mt-6 grid gap-3 sm:grid-cols-2 xl:grid-cols-3">
+              {adminMetadata.allowed_pii_labels.map((label) => {
+                const checked = adminDraft.enabled_pii_labels.includes(label);
+                return (
+                  <label
+                    key={label}
+                    className={cn(
+                      'flex items-center justify-between rounded-2xl border px-4 py-3 text-sm transition-colors',
+                      checked ? 'border-emerald-500/30 bg-emerald-500/10 text-white' : 'border-white/10 bg-[#202020] text-gray-300',
+                    )}
+                  >
+                    <span>{label}</span>
+                    <input
+                      type="checkbox"
+                      checked={checked}
+                      onChange={(event) => {
+                        setAdminDraft((prev) => {
+                          if (!prev) {
+                            return prev;
+                          }
+                          const next = event.target.checked
+                            ? [...prev.enabled_pii_labels, label]
+                            : prev.enabled_pii_labels.filter((item) => item !== label);
+                          return {
+                            ...prev,
+                            enabled_pii_labels: adminMetadata.allowed_pii_labels.filter((item) => next.includes(item)),
+                          };
+                        });
+                      }}
+                    />
+                  </label>
+                );
+              })}
+            </div>
+          </section>
+
+          <div className="grid gap-4 xl:grid-cols-3">
+            <section className="rounded-3xl border border-white/10 bg-[#191919] p-6">
+              <div>
+                <h2 className="text-lg font-semibold text-white">Prompt injection</h2>
+                <p className="mt-1 text-sm text-gray-400">Tune inspection labeling and outbound blocking for prompt-attack signals.</p>
+              </div>
+              <div className="mt-6 space-y-4">
+                <label className="flex flex-col gap-2 text-sm text-gray-300">
+                  Prompt injection label threshold
+                  <input
+                    type="number"
+                    aria-label="Prompt injection label threshold"
+                    min={adminBounds?.prompt_injection_label_threshold.min ?? 0}
+                    max={adminBounds?.prompt_injection_label_threshold.max ?? 1}
+                    step={adminBounds?.prompt_injection_label_threshold.step ?? 0.01}
+                    value={adminDraft.prompt_injection_label_threshold}
+                    onChange={(event) =>
+                      setAdminDraft((prev) =>
+                        prev
+                          ? {
+                              ...prev,
+                              prompt_injection_label_threshold: Number(event.target.value),
+                            }
+                          : prev,
+                      )
+                    }
+                    className="rounded-xl bg-[#2A2A2A] px-3 py-2.5 text-sm text-white"
+                  />
+                </label>
+                <label className="flex flex-col gap-2 text-sm text-gray-300">
+                  Prompt attack block threshold
+                  <input
+                    type="number"
+                    aria-label="Prompt attack block threshold"
+                    min={adminBounds?.prompt_attack_block_threshold.min ?? 0}
+                    max={adminBounds?.prompt_attack_block_threshold.max ?? 1}
+                    step={adminBounds?.prompt_attack_block_threshold.step ?? 0.01}
+                    value={adminDraft.prompt_attack_block_threshold}
+                    onChange={(event) =>
+                      setAdminDraft((prev) =>
+                        prev
+                          ? {
+                              ...prev,
+                              prompt_attack_block_threshold: Number(event.target.value),
+                            }
+                          : prev,
+                      )
+                    }
+                    className="rounded-xl bg-[#2A2A2A] px-3 py-2.5 text-sm text-white"
+                  />
+                </label>
+              </div>
+            </section>
+
+            <section className="rounded-3xl border border-white/10 bg-[#191919] p-6">
+              <div>
+                <h2 className="text-lg font-semibold text-white">Business risk</h2>
+                <p className="mt-1 text-sm text-gray-400">These thresholds determine the business classifier action bands.</p>
+              </div>
+              <div className="mt-6 space-y-4">
+                {(['warn', 'review', 'block'] as const).map((key) => (
+                  <label key={key} className="flex flex-col gap-2 text-sm text-gray-300">
+                    {`Business ${key} threshold`}
+                    <input
+                      type="number"
+                      aria-label={`Business ${key} threshold`}
+                      min={adminBounds?.business_thresholds.min ?? 0}
+                      max={adminBounds?.business_thresholds.max ?? 100}
+                      step={adminBounds?.business_thresholds.step ?? 1}
+                      value={adminDraft.business_thresholds[key]}
+                      onChange={(event) => patchAdminThreshold('business_thresholds', key, Number(event.target.value))}
+                      className="rounded-xl bg-[#2A2A2A] px-3 py-2.5 text-sm text-white"
+                    />
+                  </label>
+                ))}
+              </div>
+            </section>
+
+            <section className="rounded-3xl border border-white/10 bg-[#191919] p-6">
+              <div>
+                <h2 className="text-lg font-semibold text-white">Combined risk and ops</h2>
+                <p className="mt-1 text-sm text-gray-400">Combined risk thresholds govern the final inspect action and chat blocking behavior.</p>
+              </div>
+              <div className="mt-6 space-y-4">
+                {(['warn', 'review', 'block'] as const).map((key) => (
+                  <label key={key} className="flex flex-col gap-2 text-sm text-gray-300">
+                    {`Combined ${key} threshold`}
+                    <input
+                      type="number"
+                      aria-label={`Combined ${key} threshold`}
+                      min={adminBounds?.combined_thresholds.min ?? 0}
+                      max={adminBounds?.combined_thresholds.max ?? 100}
+                      step={adminBounds?.combined_thresholds.step ?? 1}
+                      value={adminDraft.combined_thresholds[key]}
+                      onChange={(event) => patchAdminThreshold('combined_thresholds', key, Number(event.target.value))}
+                      className="rounded-xl bg-[#2A2A2A] px-3 py-2.5 text-sm text-white"
+                    />
+                  </label>
+                ))}
+                <label className="flex items-center justify-between rounded-2xl border border-white/10 bg-[#202020] px-4 py-3 text-sm text-gray-300">
+                  <span>Allow outbound LLM calls</span>
+                  <input
+                    type="checkbox"
+                    aria-label="Outbound LLM enabled"
+                    checked={adminDraft.outbound_llm_enabled}
+                    onChange={(event) =>
+                      setAdminDraft((prev) =>
+                        prev
+                          ? {
+                              ...prev,
+                              outbound_llm_enabled: event.target.checked,
+                            }
+                          : prev,
+                      )
+                    }
+                  />
+                </label>
+              </div>
+            </section>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-3">
+            <button
+              onClick={() => {
+                void handleAdminSave();
+              }}
+              disabled={!adminDirty || isSavingAdminSettings}
+              className="rounded-xl bg-emerald-600 px-4 py-2.5 text-sm font-medium text-white hover:bg-emerald-500 disabled:opacity-50"
+            >
+              {isSavingAdminSettings ? (
+                <span className="inline-flex items-center gap-2">
+                  <Loader2 className="h-4 w-4 animate-spin" />
+                  Saving
+                </span>
+              ) : (
+                'Save admin settings'
+              )}
+            </button>
+            <button
+              onClick={resetAdminDraft}
+              disabled={!adminDirty}
+              className="rounded-xl border border-white/10 bg-white/5 px-4 py-2.5 text-sm text-gray-300 hover:bg-white/10 disabled:opacity-50"
+            >
+              Reset changes
+            </button>
+            <div className="text-sm text-gray-400">Changes apply immediately.</div>
+          </div>
+        </>
+      )}
     </motion.div>
   );
 
@@ -1045,17 +1469,29 @@ export default function App() {
             <button
               onClick={openSettingsPage}
               className={cn(
-                'flex w-full items-center justify-between rounded-lg border px-3 py-2 text-sm transition-colors',
+                'flex w-full items-center gap-2 rounded-lg border px-3 py-2 text-sm transition-colors',
                 activeView === 'settings'
                   ? 'border-white/20 bg-white/10 text-white'
                   : 'border-white/10 bg-white/5 text-gray-300 hover:bg-white/10',
               )}
             >
-              <span className="flex items-center gap-2">
-                <Settings className="h-4 w-4" />
-                Settings
-              </span>
-              <span className="text-xs text-gray-400">{currentChatRetentionHours}h</span>
+              <Settings className="h-4 w-4" />
+              Settings
+            </button>
+          </div>
+
+          <div className="px-3 pb-2">
+            <button
+              onClick={openAdminPage}
+              className={cn(
+                'flex w-full items-center gap-2 rounded-lg border px-3 py-2 text-sm transition-colors',
+                activeView === 'admin'
+                  ? 'border-emerald-500/30 bg-emerald-500/10 text-white'
+                  : 'border-white/10 bg-white/5 text-gray-300 hover:bg-white/10',
+              )}
+            >
+              <ShieldCheck className="h-4 w-4" />
+              Admin
             </button>
           </div>
 
@@ -1065,9 +1501,6 @@ export default function App() {
           <div className="m-3 space-y-3">
             <div className="rounded-xl border border-amber-500/20 bg-amber-500/10 p-3 text-xs text-amber-100">
               Saved history is masked-only. Reopened chats show placeholders instead of raw sensitive values.
-            </div>
-            <div className="rounded-xl border border-emerald-500/20 bg-emerald-500/10 p-3 text-xs text-emerald-100">
-              Auto-delete: {isLoadingChatHistorySettings ? 'Loading...' : formatRetentionLabel(currentChatRetentionHours)}
             </div>
           </div>
         </aside>
@@ -1081,12 +1514,14 @@ export default function App() {
                 <Menu className="h-5 w-5" />
               </button>
             )}
-            {activeView === 'settings' ? (
+            {activeView === 'settings' || activeView === 'admin' ? (
               <>
-                <button onClick={closeSettingsPage} className="rounded-md p-2 hover:bg-white/10">
+                <button onClick={closeDetailPage} className="rounded-md p-2 hover:bg-white/10">
                   <ArrowLeft className="h-4 w-4" />
                 </button>
-                <div className="rounded-lg border border-white/10 bg-white/5 px-3 py-1.5 text-sm">Settings</div>
+                <div className="rounded-lg border border-white/10 bg-white/5 px-3 py-1.5 text-sm">
+                  {activeView === 'admin' ? 'Admin' : 'Settings'}
+                </div>
               </>
             ) : (
               <>
@@ -1111,14 +1546,35 @@ export default function App() {
             >
               Security: {healthStatus === 'ready' ? (selectedProviderKeyPresent ? 'Ready' : 'Missing key') : 'Checking...'}
             </div>
-            <button
-              aria-label={activeView === 'settings' ? 'Back to chat' : 'Open settings'}
-              onClick={() => (activeView === 'settings' ? closeSettingsPage() : openSettingsPage())}
-              className="flex items-center gap-2 rounded-md px-3 py-2 hover:bg-white/10"
-            >
-              <Settings className="h-4 w-4" />
-              <span className="hidden text-sm sm:inline">{activeView === 'settings' ? 'Back to Chat' : 'Settings'}</span>
-            </button>
+            {activeView === 'chat' ? (
+              <>
+                <button
+                  aria-label="Open settings"
+                  onClick={openSettingsPage}
+                  className="flex items-center gap-2 rounded-md px-3 py-2 hover:bg-white/10"
+                >
+                  <Settings className="h-4 w-4" />
+                  <span className="hidden text-sm sm:inline">Settings</span>
+                </button>
+                <button
+                  aria-label="Open admin"
+                  onClick={openAdminPage}
+                  className="flex items-center gap-2 rounded-md px-3 py-2 hover:bg-white/10"
+                >
+                  <ShieldCheck className="h-4 w-4" />
+                  <span className="hidden text-sm sm:inline">Admin</span>
+                </button>
+              </>
+            ) : (
+              <button
+                aria-label="Back to chat"
+                onClick={closeDetailPage}
+                className="flex items-center gap-2 rounded-md px-3 py-2 hover:bg-white/10"
+              >
+                <ArrowLeft className="h-4 w-4" />
+                <span className="hidden text-sm sm:inline">Back to Chat</span>
+              </button>
+            )}
           </div>
         </header>
 
@@ -1141,7 +1597,9 @@ export default function App() {
         )}
 
         <div className="flex-1 overflow-y-auto px-4 py-6">
-          <AnimatePresence mode="wait">{activeView === 'settings' ? renderSettingsPage() : renderChatPage()}</AnimatePresence>
+          <AnimatePresence mode="wait">
+            {activeView === 'admin' ? renderAdminPage() : activeView === 'settings' ? renderSettingsPage() : renderChatPage()}
+          </AnimatePresence>
           {activeView === 'settings' ? <div className="mx-auto mt-6 max-w-4xl">{renderRuntimeCards()}</div> : null}
         </div>
 
