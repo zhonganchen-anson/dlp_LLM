@@ -75,6 +75,52 @@ cd "pii-prompt-inspector (1)"
 npm install
 ```
 
+## Required Local Models
+
+The local DLP pipeline expects Hugging Face model snapshots to already exist under `models/`.
+By default the backend starts with `DLP_ABSOLUTE_OFFLINE=true`, so these folders must be present before you run the app.
+
+Required model folders:
+
+- `models/gliner_pii` from `urchade/gliner_multi_pii-v1`
+- `models/prompt_injection_model` from `ProtectAI/deberta-v3-base-prompt-injection-v2`
+- `models/deberta_zeroshot` from `MoritzLaurer/deberta-v3-base-zeroshot-v1`
+
+### Recommended: download with the helper script
+
+Download all required models:
+
+```bash
+python download_model.py
+```
+
+Download a single model folder:
+
+```bash
+python download_model.py --model gliner_pii
+python download_model.py --model prompt_injection_model
+python download_model.py --model deberta_zeroshot
+```
+
+### Manual Hugging Face download
+
+If you prefer to download from the Hugging Face website, fetch these three repos and place their files in these exact folders:
+
+```text
+models/
+  gliner_pii/               <- urchade/gliner_multi_pii-v1
+  prompt_injection_model/   <- ProtectAI/deberta-v3-base-prompt-injection-v2
+  deberta_zeroshot/         <- MoritzLaurer/deberta-v3-base-zeroshot-v1
+```
+
+Important:
+
+- put the model files directly inside each folder, not inside an extra nested repo-name directory
+- each folder should contain files like `config.json`, tokenizer files, and model weights such as `model.safetensors`
+- these local model directories are ignored by Git, so they must be downloaded separately on every new machine
+
+If those folders are missing, the local classifier startup will fail or fall back to reduced protection modes.
+
 ## Environment
 
 Create a root `.env` file:
