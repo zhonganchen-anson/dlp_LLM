@@ -9,9 +9,19 @@ import re
 import tempfile
 import uuid
 from collections import Counter, defaultdict
+from copy import deepcopy
 from pathlib import Path
 from typing import Any, Dict, List, Tuple
 
+from backend.admin.settings import (
+    ADMIN_RUNTIME_SETTINGS_KEY,
+    ALLOWED_PII_LABELS,
+    CHAT_RETENTION_BOUNDS,
+    PROBABILITY_THRESHOLD_BOUNDS,
+    RISK_SCORE_THRESHOLD_BOUNDS,
+    build_admin_settings_defaults,
+    normalize_admin_runtime_settings,
+)
 from backend.llm.google_ai_studio_client import (
     GOOGLE_DEFAULT_MODEL,
     GoogleAIStudioClient,
@@ -19,7 +29,11 @@ from backend.llm.google_ai_studio_client import (
 from backend.llm.langchain_chat_runner import LangChainChatRunner
 from backend.llm.openrouter_client import DEFAULT_MODEL, OpenRouterClient
 from backend.privacy.mask_unmask import apply_mask, unmask_text
-from backend.storage.conversation_store import ConversationStore
+from backend.storage.conversation_store import (
+    DEFAULT_AUDIT_EVENTS_LIMIT,
+    DEFAULT_CHAT_RETENTION_HOURS,
+    ConversationStore,
+)
 from backend.storage.session_store import SessionStore, StoredMessage
 from src.extract.router import FileExtraction, extract_attachments
 from src.pii.gliner_mask import GlinerPIIMasker
@@ -283,18 +297,8 @@ class MaskedLLMFlow:
             os.environ.setdefault("HF_HUB_OFFLINE", "1")
             os.environ.setdefault("TRANSFORMERS_OFFLINE", "1")
             os.environ.setdefault("HF_HUB_DISABLE_TELEMETRY", "1")
-        # Optional hard switch to disable all outbound provider calls.
-        self.block_outbound_llm = _env_flag("DLP_BLOCK_OUTBOUND_LLM", False)
 
         self.policy = load_policy(policy_path)
-        self.masker = GlinerPIIMasker(
-            model_name_or_path=self.policy["pii"]["gliner_model"],
-            labels=self.policy["pii"]["labels"],
-            debug=False,
-            force_cuda=self.force_cuda,
-        )
-        self.business_classifier = _load_business_classifier(self.models_dir)
-        self.prompt_injection_classifier = _load_prompt_injection_classifier(self.models_dir)
         self.openrouter_client = openrouter_client or OpenRouterClient()
         self.google_ai_studio_client = google_ai_studio_client or GoogleAIStudioClient()
         self.store = store or SessionStore(
@@ -310,9 +314,172 @@ class MaskedLLMFlow:
         self.chat_runner = chat_runner or LangChainChatRunner()
         self.max_model_input_chars = int(os.getenv("DLP_MAX_MODEL_INPUT_CHARS", "18000"))
         self.max_attachment_chunks = int(os.getenv("DLP_MAX_ATTACHMENT_CHUNKS", "40"))
-        self.risk_block_threshold = float(os.getenv("DLP_RISK_BLOCK_THRESHOLD", "80"))
-        self.prompt_injection_label_threshold = float(os.getenv("DLP_PROMPT_INJECTION_LABEL_THRESHOLD", "0.5"))
-        self.prompt_attack_block_threshold = float(os.getenv("DLP_PROMPT_ATTACK_BLOCK_THRESHOLD", "0.80"))
+        self.admin_settings_defaults = build_admin_settings_defaults(
+            default_enabled_pii_labels=self.policy["pii"]["labels"],
+            prompt_injection_label_threshold=float(os.getenv("DLP_PROMPT_INJECTION_LABEL_THRESHOLD", "0.5")),
+            prompt_attack_block_threshold=float(os.getenv("DLP_PROMPT_ATTACK_BLOCK_THRESHOLD", "0.80")),
+            combined_block_threshold=int(round(float(os.getenv("DLP_RISK_BLOCK_THRESHOLD", "80")))),
+            outbound_llm_enabled=not _env_flag("DLP_BLOCK_OUTBOUND_LLM", False),
+        )
+        self._runtime_settings_updated_at: str | None = None
+        self._runtime_admin_settings = self._load_runtime_admin_settings()
+        self.masker = GlinerPIIMasker(
+            model_name_or_path=self.policy["pii"]["gliner_model"],
+            labels=self._runtime_admin_settings["enabled_pii_labels"],
+            debug=False,
+            force_cuda=self.force_cuda,
+        )
+        self.business_classifier = _load_business_classifier(self.models_dir)
+        self.prompt_injection_classifier = _load_prompt_injection_classifier(self.models_dir)
+
+    def _load_runtime_admin_settings(self) -> Dict[str, Any]:
+        raw_settings, updated_at = self.conversation_store.ensure_json_setting(
+            ADMIN_RUNTIME_SETTINGS_KEY,
+            self.admin_settings_defaults,
+        )
+        normalized = normalize_admin_runtime_settings(
+            raw_settings,
+            defaults=self.admin_settings_defaults,
+        )
+        if normalized != raw_settings:
+            updated_at = self.conversation_store.set_json_setting(ADMIN_RUNTIME_SETTINGS_KEY, normalized)
+        self._runtime_settings_updated_at = updated_at
+        return normalized
+
+    def _apply_runtime_admin_settings(self, settings: Dict[str, Any]) -> None:
+        self._runtime_admin_settings = deepcopy(settings)
+        if hasattr(self, "masker"):
+            self.masker.set_labels(list(settings["enabled_pii_labels"]))
+
+    def current_admin_settings(self) -> Dict[str, Any]:
+        current = deepcopy(self._runtime_admin_settings)
+        current["chat_retention_hours"] = self.conversation_store.get_chat_retention_hours()
+        return current
+
+    @staticmethod
+    def _classification_decision(classification: Dict[str, Any] | None) -> str:
+        raw_value = ""
+        if classification:
+            raw_value = str(classification.get("decision") or classification.get("action") or "")
+        return raw_value.strip().upper()
+
+    def _record_inspection_audit_event(self, record: StoredMessage) -> None:
+        decision = self._classification_decision(record.classification)
+        if decision not in {"REVIEW", "BLOCK"}:
+            return
+        reason_code = "combined_risk_review" if decision == "REVIEW" else "combined_risk_block"
+        self.conversation_store.record_audit_event(
+            event_type=decision,
+            stage="inspect",
+            reason_code=reason_code,
+            message_id=record.message_id,
+            conversation_id=self._record_conversation_id(record),
+            content_masked=record.masked_prompt,
+            risk_score=float(record.risk_score),
+            labels=record.labels,
+            classification=record.classification,
+            reasons=record.reasons,
+        )
+
+    def _record_chat_block_audit_event(
+        self,
+        *,
+        record: StoredMessage,
+        reason_code: str,
+        provider: str,
+        model: str,
+        classification_updates: Dict[str, Any] | None = None,
+        reasons: List[str] | None = None,
+    ) -> None:
+        audit_classification = dict(record.classification)
+        if classification_updates:
+            audit_classification.update(classification_updates)
+        self.conversation_store.record_audit_event(
+            event_type="BLOCK",
+            stage="chat",
+            reason_code=reason_code,
+            message_id=record.message_id,
+            conversation_id=self._record_conversation_id(record),
+            content_masked=record.masked_prompt,
+            risk_score=float(record.risk_score),
+            labels=record.labels,
+            classification=audit_classification,
+            reasons=reasons if reasons is not None else record.reasons,
+            provider=provider,
+            model=model,
+        )
+
+    def _admin_settings_metadata(self) -> Dict[str, Any]:
+        _, chat_retention_updated_at = self.conversation_store.get_json_setting(
+            "chat_retention_hours",
+            DEFAULT_CHAT_RETENTION_HOURS,
+        )
+        return {
+            "allowed_pii_labels": list(ALLOWED_PII_LABELS),
+            "defaults": {
+                "chat_retention_hours": DEFAULT_CHAT_RETENTION_HOURS,
+                **deepcopy(self.admin_settings_defaults),
+            },
+            "bounds": {
+                "chat_retention_hours": dict(CHAT_RETENTION_BOUNDS),
+                "prompt_injection_label_threshold": dict(PROBABILITY_THRESHOLD_BOUNDS),
+                "prompt_attack_block_threshold": dict(PROBABILITY_THRESHOLD_BOUNDS),
+                "business_thresholds": dict(RISK_SCORE_THRESHOLD_BOUNDS),
+                "combined_thresholds": dict(RISK_SCORE_THRESHOLD_BOUNDS),
+            },
+            "updated_at": {
+                "chat_retention_hours": chat_retention_updated_at,
+                "runtime_settings": self._runtime_settings_updated_at,
+            },
+        }
+
+    def get_admin_settings(self, *, session_email: str) -> Dict[str, Any]:
+        cleanup = self.conversation_store.purge_expired_conversations()
+        return {
+            "session": {
+                "authenticated": True,
+                "email": session_email,
+            },
+            "settings": self.current_admin_settings(),
+            "metadata": self._admin_settings_metadata(),
+            "deleted_count": cleanup["deleted_count"],
+            "deleted_conversation_ids": cleanup["deleted_conversation_ids"],
+        }
+
+    def list_admin_audit_events(
+        self,
+        *,
+        event_type: str | None = None,
+        limit: int = DEFAULT_AUDIT_EVENTS_LIMIT,
+    ) -> Dict[str, Any]:
+        return self.conversation_store.list_audit_events(event_type=event_type, limit=limit)
+
+    def update_admin_settings(self, *, session_email: str, settings: Dict[str, Any]) -> Dict[str, Any]:
+        payload = dict(settings)
+        if "chat_retention_hours" not in payload:
+            raise ValueError("chat_retention_hours is required.")
+        chat_retention_hours = int(payload.pop("chat_retention_hours"))
+        normalized = normalize_admin_runtime_settings(
+            payload,
+            defaults=self.admin_settings_defaults,
+        )
+        self.conversation_store.set_chat_retention_hours(chat_retention_hours)
+        self._runtime_settings_updated_at = self.conversation_store.set_json_setting(
+            ADMIN_RUNTIME_SETTINGS_KEY,
+            normalized,
+        )
+        self._apply_runtime_admin_settings(normalized)
+        cleanup = self.conversation_store.purge_expired_conversations()
+        return {
+            "session": {
+                "authenticated": True,
+                "email": session_email,
+            },
+            "settings": self.current_admin_settings(),
+            "metadata": self._admin_settings_metadata(),
+            "deleted_count": cleanup["deleted_count"],
+            "deleted_conversation_ids": cleanup["deleted_conversation_ids"],
+        }
 
     def runtime_status(self) -> Dict[str, Any]:
         cuda_available = False
@@ -341,6 +508,7 @@ class MaskedLLMFlow:
                 "model_name": getattr(self.prompt_injection_classifier, "loaded_model_name", None),
             },
             "pending_messages": self.store.runtime_stats(),
+            "admin_settings": self.current_admin_settings(),
         }
 
     @staticmethod
@@ -428,6 +596,7 @@ class MaskedLLMFlow:
         attachments: List[Dict[str, Any]],
     ) -> Dict[str, Any]:
         _ = prompt_text
+        runtime_settings = deepcopy(self._runtime_admin_settings)
         extractions = _extract_attachments(attachments, self.policy)
         masked_chunk_records: List[Dict[str, Any]] = []
         chunk_pii_entities: List[Dict[str, Any]] = []
@@ -530,6 +699,7 @@ class MaskedLLMFlow:
         classifier_output = self.business_classifier.analyze_text(
             masked_text=masked_text_for_classifier,
             pii_score=pii_score,
+            thresholds=runtime_settings["business_thresholds"],
         )
         prompt_injection_output = self.prompt_injection_classifier.analyze_text(masked_text_for_classifier)
         prompt_attack_probability = float(prompt_injection_output["prompt_attack_probability"])
@@ -537,11 +707,14 @@ class MaskedLLMFlow:
         business_probability = float(classifier_output["business_probability"])
         combined_risk_probability = max(business_probability, prompt_attack_probability)
         combined_risk_score = int(round(combined_risk_probability * 100.0))
-        combined_action = risk_action_for_score(combined_risk_score)
+        combined_action = risk_action_for_score(
+            combined_risk_score,
+            runtime_settings["combined_thresholds"],
+        )
         extraction_failures = _collect_extraction_failures(extractions)
 
         labels = [combined_action, str(classifier_output["top_label"])]
-        if prompt_attack_probability >= self.prompt_injection_label_threshold:
+        if prompt_attack_probability >= runtime_settings["prompt_injection_label_threshold"]:
             labels.append("PROMPT_INJECTION")
         reasons = [
             f"aggregation=max(business_probability,prompt_attack_probability)={combined_risk_probability:.3f}",
@@ -651,6 +824,7 @@ class MaskedLLMFlow:
             model_input_metadata=input_metadata,
         )
         self.store.put(record)
+        self._record_inspection_audit_event(record)
 
         return {
             "message_id": message_id,
@@ -683,14 +857,15 @@ class MaskedLLMFlow:
         resolved_model = model or DEFAULT_MODEL
         provider = _model_provider(resolved_model)
         conversation_id = self._record_conversation_id(record)
+        runtime_settings = self.current_admin_settings()
 
-        if self.block_outbound_llm:
+        if not runtime_settings["outbound_llm_enabled"]:
             warning = (
                 "Request blocked by policy. "
-                "Outbound LLM calls are disabled (DLP_BLOCK_OUTBOUND_LLM=true)."
+                "Outbound LLM calls are disabled in admin settings."
             )
             LOGGER.warning(
-                "Blocked outbound LLM call message_id=%s conversation_id=%s reason=block_outbound_llm",
+                "Blocked outbound LLM call message_id=%s conversation_id=%s reason=admin_outbound_disabled",
                 message_id,
                 conversation_id,
             )
@@ -701,6 +876,16 @@ class MaskedLLMFlow:
                 provider="blocked_outbound_policy",
                 model=resolved_model,
                 usage=None,
+            )
+            self._record_chat_block_audit_event(
+                record=record,
+                reason_code="outbound_llm_disabled",
+                provider="blocked_outbound_policy",
+                model=resolved_model,
+                classification_updates={
+                    "audit_guardrail_type": "OUTBOUND_LLM_DISABLED",
+                },
+                reasons=[*record.reasons, "outbound_llm_enabled=false"],
             )
             payload: Dict[str, Any] = {
                 "message_id": message_id,
@@ -721,12 +906,16 @@ class MaskedLLMFlow:
             return payload
 
         risk_score = float(record.risk_score)
-        risk_action = str(record.classification.get("action") or record.classification.get("decision") or "").upper()
-        if risk_action == "BLOCK" or risk_score >= self.risk_block_threshold:
+        risk_action = risk_action_for_score(
+            int(round(risk_score)),
+            runtime_settings["combined_thresholds"],
+        )
+        combined_block_threshold = float(runtime_settings["combined_thresholds"]["block"])
+        if risk_action == "BLOCK" or risk_score >= combined_block_threshold:
             warning = (
                 "Request blocked by risk policy: "
                 f"risk_score={risk_score:.1f}, action={risk_action or 'UNKNOWN'}, "
-                f"threshold={self.risk_block_threshold:.1f}. "
+                f"threshold={combined_block_threshold:.1f}. "
                 "No upstream LLM call was made."
             )
             LOGGER.warning(
@@ -735,7 +924,7 @@ class MaskedLLMFlow:
                 conversation_id,
                 risk_score,
                 risk_action,
-                self.risk_block_threshold,
+                combined_block_threshold,
             )
             summary = self._persist_turn(
                 record=record,
@@ -744,6 +933,23 @@ class MaskedLLMFlow:
                 provider="blocked_by_risk",
                 model=resolved_model,
                 usage=None,
+            )
+            self._record_chat_block_audit_event(
+                record=record,
+                reason_code="combined_risk_block_enforced",
+                provider="blocked_by_risk",
+                model=resolved_model,
+                classification_updates={
+                    "audit_guardrail_type": "RISK_SCORE",
+                    "audit_risk_action": risk_action,
+                    "audit_guardrail_threshold": combined_block_threshold,
+                },
+                reasons=[
+                    *record.reasons,
+                    f"risk_score={risk_score:.1f}",
+                    f"risk_action={risk_action}",
+                    f"combined_block_threshold={combined_block_threshold:.1f}",
+                ],
             )
             payload: Dict[str, Any] = {
                 "message_id": message_id,
@@ -758,7 +964,7 @@ class MaskedLLMFlow:
                     "type": "RISK_SCORE",
                     "risk_score": risk_score,
                     "risk_action": risk_action,
-                    "threshold": self.risk_block_threshold,
+                    "threshold": combined_block_threshold,
                 },
             }
             if unmask_output:
@@ -767,11 +973,12 @@ class MaskedLLMFlow:
             return payload
 
         prompt_attack_probability = float(record.classification.get("prompt_attack_probability", 0.0))
-        if prompt_attack_probability >= self.prompt_attack_block_threshold:
+        prompt_attack_block_threshold = float(runtime_settings["prompt_attack_block_threshold"])
+        if prompt_attack_probability >= prompt_attack_block_threshold:
             warning = (
                 "Request blocked by prompt-injection guardrail: "
                 f"prompt_attack_probability={prompt_attack_probability:.3f} "
-                f"meets/exceeds threshold={self.prompt_attack_block_threshold:.3f}. "
+                f"meets/exceeds threshold={prompt_attack_block_threshold:.3f}. "
                 "No upstream LLM call was made."
             )
             LOGGER.warning(
@@ -779,7 +986,7 @@ class MaskedLLMFlow:
                 message_id,
                 conversation_id,
                 prompt_attack_probability,
-                self.prompt_attack_block_threshold,
+                prompt_attack_block_threshold,
             )
             summary = self._persist_turn(
                 record=record,
@@ -788,6 +995,22 @@ class MaskedLLMFlow:
                 provider="blocked_by_guardrail",
                 model=resolved_model,
                 usage=None,
+            )
+            self._record_chat_block_audit_event(
+                record=record,
+                reason_code="prompt_attack_block_enforced",
+                provider="blocked_by_guardrail",
+                model=resolved_model,
+                classification_updates={
+                    "audit_guardrail_type": "PROMPT_ATTACK_PROBABILITY",
+                    "audit_guardrail_threshold": prompt_attack_block_threshold,
+                    "audit_prompt_attack_probability": prompt_attack_probability,
+                },
+                reasons=[
+                    *record.reasons,
+                    f"prompt_attack_probability={prompt_attack_probability:.3f}",
+                    f"prompt_attack_block_threshold={prompt_attack_block_threshold:.3f}",
+                ],
             )
             payload: Dict[str, Any] = {
                 "message_id": message_id,
@@ -801,7 +1024,7 @@ class MaskedLLMFlow:
                 "guardrail": {
                     "type": "PROMPT_ATTACK_PROBABILITY",
                     "prompt_attack_probability": prompt_attack_probability,
-                    "threshold": self.prompt_attack_block_threshold,
+                    "threshold": prompt_attack_block_threshold,
                 },
             }
             if unmask_output:

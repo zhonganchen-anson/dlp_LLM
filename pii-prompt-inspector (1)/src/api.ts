@@ -40,6 +40,84 @@ export type ChatHistorySettings = {
   deleted_conversation_ids?: string[];
 };
 
+export type ThresholdSettings = {
+  warn: number;
+  review: number;
+  block: number;
+};
+
+export type AdminSessionResponse = {
+  authenticated: boolean;
+  email?: string | null;
+};
+
+export type AdminSettings = {
+  chat_retention_hours: number;
+  enabled_pii_labels: string[];
+  prompt_injection_label_threshold: number;
+  prompt_attack_block_threshold: number;
+  business_thresholds: ThresholdSettings;
+  combined_thresholds: ThresholdSettings;
+  outbound_llm_enabled: boolean;
+};
+
+export type AdminSettingsMetadata = {
+  allowed_pii_labels: string[];
+  defaults: AdminSettings;
+  bounds: {
+    chat_retention_hours: { min: number; max: number; step: number };
+    prompt_injection_label_threshold: { min: number; max: number; step: number };
+    prompt_attack_block_threshold: { min: number; max: number; step: number };
+    business_thresholds: { min: number; max: number; step: number };
+    combined_thresholds: { min: number; max: number; step: number };
+  };
+  updated_at?: {
+    chat_retention_hours?: string | null;
+    runtime_settings?: string | null;
+  };
+};
+
+export type AdminSettingsResponse = {
+  session: AdminSessionResponse;
+  settings: AdminSettings;
+  metadata: AdminSettingsMetadata;
+  deleted_count?: number;
+  deleted_conversation_ids?: string[];
+};
+
+export type AuditEvent = {
+  id: string;
+  event_type: 'REVIEW' | 'BLOCK' | string;
+  stage: 'inspect' | 'chat' | string;
+  reason_code: string;
+  message_id?: string | null;
+  conversation_id?: string | null;
+  content_masked_excerpt: string;
+  risk_score?: number | null;
+  labels?: string[];
+  classification?: Record<string, unknown>;
+  reasons?: string[];
+  provider?: string | null;
+  model?: string | null;
+  created_at: string;
+};
+
+export type AuditEventsSummary = {
+  total_events: number;
+  review_events: number;
+  block_events: number;
+  last_event_at?: string | null;
+};
+
+export type AuditEventsResponse = {
+  events: AuditEvent[];
+  summary: AuditEventsSummary;
+  filters?: {
+    event_type?: 'REVIEW' | 'BLOCK' | string | null;
+    limit: number;
+  };
+};
+
 export type DeleteConversationResponse = {
   ok: boolean;
   deleted: boolean;
@@ -54,6 +132,10 @@ export type HealthResponse = {
   outbound_llm_blocked?: boolean;
   risk_block_threshold?: number;
   prompt_attack_block_threshold?: number;
+  prompt_injection_label_threshold?: number;
+  business_thresholds?: ThresholdSettings;
+  combined_thresholds?: ThresholdSettings;
+  enabled_pii_labels?: string[];
   force_cuda_configured?: boolean;
   default_models?: {
     openrouter?: string;
@@ -84,6 +166,7 @@ export type RuntimeStatusResponse = {
     pending_messages: number;
     db_path: string;
   };
+  admin_settings?: AdminSettings;
 };
 
 export type InspectEntity = {
@@ -104,7 +187,7 @@ export type InspectResponse = {
   risk_score: number;
   labels: string[];
   classification?: {
-    decision?: 'ALLOW' | 'WARN' | 'BLOCK' | string;
+    decision?: 'ALLOW' | 'WARN' | 'REVIEW' | 'BLOCK' | string;
     action?: 'ALLOW' | 'WARN' | 'REVIEW' | 'BLOCK' | string;
     severity?: string;
     business_sensitive?: boolean;
@@ -138,10 +221,17 @@ export type ChatOptions = {
 
 const API_BASE_URL = import.meta.env.VITE_API_BASE_URL || '';
 
-async function requestJson<T>(path: string, init?: RequestInit): Promise<T> {
+async function requestJson<T>(
+  path: string,
+  init?: RequestInit,
+  options?: { includeCredentials?: boolean },
+): Promise<T> {
   let response: Response;
   try {
-    response = await fetch(`${API_BASE_URL}${path}`, init);
+    response = await fetch(`${API_BASE_URL}${path}`, {
+      ...init,
+      credentials: options?.includeCredentials ? 'include' : init?.credentials,
+    });
   } catch (error) {
     throw new Error('Backend unreachable. Start the FastAPI server and retry.');
   }
@@ -168,6 +258,10 @@ async function requestJson<T>(path: string, init?: RequestInit): Promise<T> {
   }
 
   return payload as T;
+}
+
+function adminRequestJson<T>(path: string, init?: RequestInit): Promise<T> {
+  return requestJson<T>(path, init, { includeCredentials: true });
 }
 
 export function health(): Promise<HealthResponse> {
@@ -224,13 +318,58 @@ export function deleteConversation(conversationId: string): Promise<DeleteConver
 }
 
 export function getChatHistorySettings(): Promise<ChatHistorySettings> {
-  return requestJson<ChatHistorySettings>('/api/settings/chat-history');
+  return adminRequestJson<ChatHistorySettings>('/api/settings/chat-history');
 }
 
 export function updateChatHistorySettings(chat_retention_hours: number): Promise<ChatHistorySettings> {
-  return requestJson<ChatHistorySettings>('/api/settings/chat-history', {
+  return adminRequestJson<ChatHistorySettings>('/api/settings/chat-history', {
     method: 'PUT',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ chat_retention_hours }),
   });
+}
+
+export function getAdminSession(): Promise<AdminSessionResponse> {
+  return adminRequestJson<AdminSessionResponse>('/api/admin/session');
+}
+
+export function adminLogin(email: string, password: string): Promise<AdminSessionResponse> {
+  return adminRequestJson<AdminSessionResponse>('/api/admin/login', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ email, password }),
+  });
+}
+
+export function adminLogout(): Promise<AdminSessionResponse> {
+  return adminRequestJson<AdminSessionResponse>('/api/admin/logout', {
+    method: 'POST',
+  });
+}
+
+export function getAdminSettings(): Promise<AdminSettingsResponse> {
+  return adminRequestJson<AdminSettingsResponse>('/api/admin/settings');
+}
+
+export function updateAdminSettings(settings: AdminSettings): Promise<AdminSettingsResponse> {
+  return adminRequestJson<AdminSettingsResponse>('/api/admin/settings', {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(settings),
+  });
+}
+
+export function getAdminAuditEvents(options?: {
+  eventType?: 'ALL' | 'REVIEW' | 'BLOCK';
+  limit?: number;
+}): Promise<AuditEventsResponse> {
+  const params = new URLSearchParams();
+  if (options?.eventType && options.eventType !== 'ALL') {
+    params.set('event_type', options.eventType);
+  }
+  if (typeof options?.limit === 'number') {
+    params.set('limit', String(options.limit));
+  }
+  const query = params.toString();
+  return adminRequestJson<AuditEventsResponse>(`/api/admin/audit-events${query ? `?${query}` : ''}`);
 }

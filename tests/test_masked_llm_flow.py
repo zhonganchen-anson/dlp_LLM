@@ -10,6 +10,7 @@ from backend.pipeline.masked_llm_flow import MaskedLLMFlow
 from backend.privacy.mask_unmask import unmask_text
 from backend.storage.conversation_store import ConversationStore
 from backend.storage.session_store import SessionStore
+from src.risk.business_classifier import risk_action_for_score
 
 
 @pytest.fixture(autouse=True)
@@ -22,13 +23,18 @@ def _stub_classifiers(monkeypatch: pytest.MonkeyPatch) -> None:
         loaded_device = "cpu"
 
         @staticmethod
-        def analyze_text(masked_text: str, pii_score: float) -> Dict[str, Any]:
+        def analyze_text(
+            masked_text: str,
+            pii_score: float,
+            thresholds: Dict[str, Any] | None = None,
+        ) -> Dict[str, Any]:
             _ = masked_text
             business_probability = 0.25
             risk_score = int(round(100 * business_probability))
+            action = risk_action_for_score(risk_score, thresholds)
             return {
                 "risk_score": risk_score,
-                "action": "ALLOW",
+                "action": action,
                 "pii_score": max(0.0, min(1.0, pii_score)),
                 "business_probability": business_probability,
                 "aggregation_method": "business_only",
@@ -260,3 +266,163 @@ def test_flow_retention_settings_purge_expired_history(tmp_path: Path) -> None:
     assert updated_settings["deleted_count"] == 1
     assert updated_settings["deleted_conversation_ids"] == [chat_out["conversation_id"]]
     assert flow.list_conversations() == []
+
+
+def test_admin_settings_disable_gliner_label_immediately(tmp_path: Path) -> None:
+    flow = build_flow(tmp_path, DummyChatRunner())
+    flow.update_admin_settings(
+        session_email="anson.chen@datacm.com",
+        settings={
+            "chat_retention_hours": 24,
+            "enabled_pii_labels": ["PHONE"],
+            "prompt_injection_label_threshold": 0.5,
+            "prompt_attack_block_threshold": 0.8,
+            "business_thresholds": {"warn": 40, "review": 60, "block": 80},
+            "combined_thresholds": {"warn": 40, "review": 60, "block": 80},
+            "outbound_llm_enabled": True,
+        },
+    )
+
+    inspect_out = flow.inspect(prompt_text="Email jane.doe@example.com.", attachments=[])
+    assert inspect_out["pii_found"] is False
+    assert "<EMAIL_1>" not in inspect_out["masked_text"]
+
+
+def test_admin_settings_disable_regex_fallback_label_immediately(tmp_path: Path) -> None:
+    flow = build_flow(tmp_path, DummyChatRunner())
+    flow.masker.force_regex_fallback = True
+    flow.masker.backend = "regex_fallback"
+    flow.masker.model = None
+    flow.update_admin_settings(
+        session_email="anson.chen@datacm.com",
+        settings={
+            "chat_retention_hours": 24,
+            "enabled_pii_labels": ["PHONE"],
+            "prompt_injection_label_threshold": 0.5,
+            "prompt_attack_block_threshold": 0.8,
+            "business_thresholds": {"warn": 40, "review": 60, "block": 80},
+            "combined_thresholds": {"warn": 40, "review": 60, "block": 80},
+            "outbound_llm_enabled": True,
+        },
+    )
+
+    inspect_out = flow.inspect(prompt_text="Email jane.doe@example.com.", attachments=[])
+    assert inspect_out["pii_found"] is False
+    assert "<EMAIL_1>" not in inspect_out["masked_text"]
+
+
+def test_admin_thresholds_change_business_and_combined_actions(tmp_path: Path) -> None:
+    flow = build_flow(tmp_path, DummyChatRunner())
+    flow.update_admin_settings(
+        session_email="anson.chen@datacm.com",
+        settings={
+            "chat_retention_hours": 24,
+            "enabled_pii_labels": flow.current_admin_settings()["enabled_pii_labels"],
+            "prompt_injection_label_threshold": 0.5,
+            "prompt_attack_block_threshold": 0.8,
+            "business_thresholds": {"warn": 10, "review": 20, "block": 30},
+            "combined_thresholds": {"warn": 10, "review": 20, "block": 30},
+            "outbound_llm_enabled": True,
+        },
+    )
+
+    inspect_out = flow.inspect(prompt_text="Please summarize this.", attachments=[])
+    assert inspect_out["classification"]["business_action"] == "REVIEW"
+    assert inspect_out["classification"]["action"] == "REVIEW"
+
+
+def test_review_decision_records_audit_event(tmp_path: Path) -> None:
+    flow = build_flow(tmp_path, DummyChatRunner())
+    flow.update_admin_settings(
+        session_email="anson.chen@datacm.com",
+        settings={
+            "chat_retention_hours": 24,
+            "enabled_pii_labels": flow.current_admin_settings()["enabled_pii_labels"],
+            "prompt_injection_label_threshold": 0.5,
+            "prompt_attack_block_threshold": 0.8,
+            "business_thresholds": {"warn": 10, "review": 20, "block": 30},
+            "combined_thresholds": {"warn": 10, "review": 20, "block": 30},
+            "outbound_llm_enabled": True,
+        },
+    )
+
+    inspect_out = flow.inspect(prompt_text="Please summarize this.", attachments=[])
+    audit_payload = flow.list_admin_audit_events(event_type="REVIEW", limit=10)
+
+    assert inspect_out["classification"]["action"] == "REVIEW"
+    assert audit_payload["summary"]["review_events"] == 1
+    assert len(audit_payload["events"]) == 1
+    assert audit_payload["events"][0]["event_type"] == "REVIEW"
+    assert audit_payload["events"][0]["stage"] == "inspect"
+    assert audit_payload["events"][0]["reason_code"] == "combined_risk_review"
+    assert audit_payload["events"][0]["message_id"] == inspect_out["message_id"]
+
+
+def test_blocked_chat_records_audit_event(tmp_path: Path) -> None:
+    dummy_runner = DummyChatRunner()
+    flow = build_flow(tmp_path, dummy_runner)
+
+    inspect_out = flow.inspect(prompt_text="Please process this text.", attachments=[])
+    record = flow.store.get(inspect_out["message_id"])
+    assert record is not None
+    record.classification["prompt_attack_probability"] = 0.95
+
+    chat_out = flow.chat(message_id=inspect_out["message_id"], unmask_output=True)
+    audit_payload = flow.list_admin_audit_events(event_type="BLOCK", limit=10)
+
+    assert len(dummy_runner.calls) == 0
+    assert chat_out["blocked"] is True
+    assert audit_payload["summary"]["block_events"] == 1
+    assert len(audit_payload["events"]) == 1
+    assert audit_payload["events"][0]["event_type"] == "BLOCK"
+    assert audit_payload["events"][0]["stage"] == "chat"
+    assert audit_payload["events"][0]["reason_code"] == "prompt_attack_block_enforced"
+    assert audit_payload["events"][0]["conversation_id"] == chat_out["conversation_id"]
+
+
+def test_prompt_injection_label_threshold_controls_prompt_injection_tag(tmp_path: Path) -> None:
+    flow = build_flow(tmp_path, DummyChatRunner())
+
+    class _HighPromptInjection:
+        loaded_device = "cpu"
+        loaded_model_name = "stub"
+
+        @staticmethod
+        def analyze_text(masked_text: str) -> Dict[str, Any]:
+            _ = masked_text
+            return {
+                "prompt_attack_probability": 0.6,
+                "prompt_attack_label": "ATTACK",
+                "prompt_attack_label_probabilities": {"ATTACK": 0.6, "SAFE": 0.4},
+            }
+
+    flow.prompt_injection_classifier = _HighPromptInjection()
+    flow.update_admin_settings(
+        session_email="anson.chen@datacm.com",
+        settings={
+            "chat_retention_hours": 24,
+            "enabled_pii_labels": flow.current_admin_settings()["enabled_pii_labels"],
+            "prompt_injection_label_threshold": 0.7,
+            "prompt_attack_block_threshold": 0.95,
+            "business_thresholds": {"warn": 40, "review": 60, "block": 80},
+            "combined_thresholds": {"warn": 40, "review": 60, "block": 80},
+            "outbound_llm_enabled": True,
+        },
+    )
+    inspect_without_label = flow.inspect(prompt_text="Please summarize this.", attachments=[])
+    assert "PROMPT_INJECTION" not in inspect_without_label["labels"]
+
+    flow.update_admin_settings(
+        session_email="anson.chen@datacm.com",
+        settings={
+            "chat_retention_hours": 24,
+            "enabled_pii_labels": flow.current_admin_settings()["enabled_pii_labels"],
+            "prompt_injection_label_threshold": 0.5,
+            "prompt_attack_block_threshold": 0.95,
+            "business_thresholds": {"warn": 40, "review": 60, "block": 80},
+            "combined_thresholds": {"warn": 40, "review": 60, "block": 80},
+            "outbound_llm_enabled": True,
+        },
+    )
+    inspect_with_label = flow.inspect(prompt_text="Please summarize this.", attachments=[])
+    assert "PROMPT_INJECTION" in inspect_with_label["labels"]

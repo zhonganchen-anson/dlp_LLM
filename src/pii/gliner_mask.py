@@ -235,7 +235,11 @@ class GlinerPIIMasker:
             "backend": self.backend,
             "device": self.device,
             "force_cuda": self.force_cuda,
+            "enabled_labels": list(self.labels),
         }
+
+    def set_labels(self, labels: List[str]) -> None:
+        self.labels = list(labels or CANONICAL_LABELS)
 
     def _build_gliner_model(self, target_device: str):
         from gliner import GLiNER  # type: ignore
@@ -355,7 +359,8 @@ class GlinerPIIMasker:
             spans = self._detect_with_gliner(text)
             if spans:
                 return spans
-        return _regex_fallback_spans(text)
+        allowed = set(self.labels)
+        return [span for span in _regex_fallback_spans(text) if span["label"] in allowed]
 
     def mask_text(self, text: str) -> Dict[str, Any]:
         spans_raw = self.detect_entities(text)
