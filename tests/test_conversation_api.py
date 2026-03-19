@@ -265,6 +265,12 @@ def test_admin_settings_require_authentication(api_client: TestClient) -> None:
     assert response.json()["detail"] == "Admin authentication required."
 
 
+def test_admin_audit_events_require_authentication(api_client: TestClient) -> None:
+    response = api_client.get("/api/admin/audit-events")
+    assert response.status_code == 401
+    assert response.json()["detail"] == "Admin authentication required."
+
+
 def test_admin_logout_clears_session(api_client: TestClient) -> None:
     _login_admin(api_client)
     logout_response = api_client.post("/api/admin/logout")
@@ -274,6 +280,49 @@ def test_admin_logout_clears_session(api_client: TestClient) -> None:
     session_response = api_client.get("/api/admin/session")
     assert session_response.status_code == 200
     assert session_response.json()["authenticated"] is False
+
+
+def test_admin_audit_events_endpoint_returns_review_and_block_entries(api_client: TestClient) -> None:
+    _login_admin(api_client)
+    save_response = api_client.put(
+        "/api/admin/settings",
+        json={
+            "chat_retention_hours": 24,
+            "enabled_pii_labels": ["PERSON", "EMAIL"],
+            "prompt_injection_label_threshold": 0.5,
+            "prompt_attack_block_threshold": 0.8,
+            "business_thresholds": {"warn": 10, "review": 15, "block": 30},
+            "combined_thresholds": {"warn": 10, "review": 15, "block": 30},
+            "outbound_llm_enabled": True,
+        },
+    )
+    assert save_response.status_code == 200
+
+    inspect_response = api_client.post("/api/inspect", json={"text": "Review this prompt", "attachments": []})
+    assert inspect_response.status_code == 200
+    inspected = inspect_response.json()
+    assert inspected["classification"]["action"] == "REVIEW"
+
+    assert app_module._FLOW is not None
+    record = app_module._FLOW.store.get(inspected["message_id"])
+    assert record is not None
+    record.classification["prompt_attack_probability"] = 0.95
+
+    blocked_response = api_client.post(
+        "/api/chat",
+        json={"message_id": inspected["message_id"], "unmask_output": True},
+    )
+    assert blocked_response.status_code == 200
+    assert blocked_response.json()["blocked"] is True
+
+    audit_response = api_client.get("/api/admin/audit-events?limit=20")
+    assert audit_response.status_code == 200
+    payload = audit_response.json()
+
+    assert payload["summary"]["review_events"] >= 1
+    assert payload["summary"]["block_events"] >= 1
+    assert any(event["event_type"] == "REVIEW" and event["stage"] == "inspect" for event in payload["events"])
+    assert any(event["event_type"] == "BLOCK" and event["stage"] == "chat" for event in payload["events"])
 
 
 def test_disabled_admin_cannot_log_in(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

@@ -17,7 +17,7 @@ The browser never talks to model providers directly and never receives provider 
 - Only masked history is persisted. Reopened threads show placeholders instead of raw sensitive values.
 - Provider calls now run through LangChain while keeping the existing masking and guardrail checks.
 - Admins can sign in to update chat retention, enabled PII labels, prompt-injection thresholds, business thresholds,
-  combined risk thresholds, and outbound LLM access without restarting the backend.
+  combined risk thresholds, outbound LLM access, and review/block audit visibility without restarting the backend.
 
 ## Security Model
 
@@ -140,6 +140,9 @@ The UI now includes a separate `Admin` view protected by backend session auth. P
 
 Changes are applied immediately and persisted in SQLite.
 
+The Admin panel also includes an audit log view for recent `REVIEW` and `BLOCK` activity. Audit records are stored
+locally in SQLite with masked-only prompt excerpts, decision metadata, reasons, and block enforcement context.
+
 ### Admin Auth File
 
 Admin accounts live in `configs/admin_auth.yml`:
@@ -207,6 +210,7 @@ account also invalidates that admin session on the next protected request.
 - `POST /api/admin/logout`
 - `GET /api/admin/settings`
 - `PUT /api/admin/settings`
+- `GET /api/admin/audit-events`
 
 ### Protected legacy settings route
 

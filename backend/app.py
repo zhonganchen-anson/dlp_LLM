@@ -8,7 +8,7 @@ import secrets
 from typing import Any, Dict, List, Optional
 
 from dotenv import load_dotenv
-from fastapi import Depends, FastAPI, HTTPException, Request
+from fastapi import Depends, FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 from starlette.middleware.sessions import SessionMiddleware
@@ -261,6 +261,21 @@ def update_admin_settings(
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except Exception as exc:  # pragma: no cover - defensive guard
         raise HTTPException(status_code=500, detail=f"Admin settings update failed: {exc}") from exc
+
+
+@app.get("/api/admin/audit-events")
+def get_admin_audit_events(
+    event_type: Optional[str] = Query(default=None),
+    limit: int = Query(default=100, ge=1, le=500),
+    admin_email: str = Depends(require_admin_session),
+) -> Dict[str, Any]:
+    try:
+        _ = admin_email
+        return get_flow().list_admin_audit_events(event_type=event_type, limit=limit)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:  # pragma: no cover - defensive guard
+        raise HTTPException(status_code=500, detail=f"Admin audit log failed: {exc}") from exc
 
 
 @app.post("/api/inspect")

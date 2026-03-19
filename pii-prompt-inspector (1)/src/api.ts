@@ -85,6 +85,39 @@ export type AdminSettingsResponse = {
   deleted_conversation_ids?: string[];
 };
 
+export type AuditEvent = {
+  id: string;
+  event_type: 'REVIEW' | 'BLOCK' | string;
+  stage: 'inspect' | 'chat' | string;
+  reason_code: string;
+  message_id?: string | null;
+  conversation_id?: string | null;
+  content_masked_excerpt: string;
+  risk_score?: number | null;
+  labels?: string[];
+  classification?: Record<string, unknown>;
+  reasons?: string[];
+  provider?: string | null;
+  model?: string | null;
+  created_at: string;
+};
+
+export type AuditEventsSummary = {
+  total_events: number;
+  review_events: number;
+  block_events: number;
+  last_event_at?: string | null;
+};
+
+export type AuditEventsResponse = {
+  events: AuditEvent[];
+  summary: AuditEventsSummary;
+  filters?: {
+    event_type?: 'REVIEW' | 'BLOCK' | string | null;
+    limit: number;
+  };
+};
+
 export type DeleteConversationResponse = {
   ok: boolean;
   deleted: boolean;
@@ -154,7 +187,7 @@ export type InspectResponse = {
   risk_score: number;
   labels: string[];
   classification?: {
-    decision?: 'ALLOW' | 'WARN' | 'BLOCK' | string;
+    decision?: 'ALLOW' | 'WARN' | 'REVIEW' | 'BLOCK' | string;
     action?: 'ALLOW' | 'WARN' | 'REVIEW' | 'BLOCK' | string;
     severity?: string;
     business_sensitive?: boolean;
@@ -324,4 +357,19 @@ export function updateAdminSettings(settings: AdminSettings): Promise<AdminSetti
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(settings),
   });
+}
+
+export function getAdminAuditEvents(options?: {
+  eventType?: 'ALL' | 'REVIEW' | 'BLOCK';
+  limit?: number;
+}): Promise<AuditEventsResponse> {
+  const params = new URLSearchParams();
+  if (options?.eventType && options.eventType !== 'ALL') {
+    params.set('event_type', options.eventType);
+  }
+  if (typeof options?.limit === 'number') {
+    params.set('limit', String(options.limit));
+  }
+  const query = params.toString();
+  return adminRequestJson<AuditEventsResponse>(`/api/admin/audit-events${query ? `?${query}` : ''}`);
 }
