@@ -25,6 +25,7 @@ import {
   adminLogout,
   chat,
   deleteConversation,
+  getAdminAuditEvents,
   getAdminSession,
   getAdminSettings,
   getConversation,
@@ -37,6 +38,8 @@ import {
   type AdminSettings,
   type AdminSettingsResponse,
   type ApiAttachment,
+  type AuditEvent,
+  type AuditEventsResponse,
   type ChatResponse,
   type ConversationSummary,
   type HealthResponse,
@@ -72,13 +75,15 @@ type Message = {
 };
 
 type AppView = 'chat' | 'settings' | 'admin';
+type AdminAuditFilter = 'ALL' | 'REVIEW' | 'BLOCK';
 
-const DEFAULT_MODEL = 'meta-llama/llama-3.3-70b-instruct:free';
+const DEFAULT_MODEL = 'google/gemini-3.1-flash-lite-preview';
 const MAX_CHAT_RETENTION_HOURS = 24 * 365;
+const AUDIT_LOG_LIMIT = 100;
 const ATTACHMENT_INLINE_MAX_BYTES = 5 * 1024 * 1024;
 const MODEL_OPTIONS = [
-  { value: DEFAULT_MODEL, label: 'OpenRouter - Llama 3.3 70B (free)' },
-  { value: 'google/gemini-3.1-flash-lite-preview', label: 'Google AI Studio - Gemini 3.1 Flash-Lite Preview' },
+  { value: DEFAULT_MODEL, label: 'Google AI Studio - Gemini 3.1 Flash-Lite Preview' },
+  { value: 'meta-llama/llama-3.3-70b-instruct:free', label: 'OpenRouter - Llama 3.3 70B (free)' },
   { value: 'google/gemini-3-pro-preview', label: 'Google AI Studio - Gemini 3 Pro Preview' },
   { value: 'google/gemini-3-flash-preview', label: 'Google AI Studio - Gemini 3 Flash Preview' },
   { value: 'google/gemini-2.5-flash', label: 'Google AI Studio - Gemini 2.5 Flash' },
@@ -129,6 +134,28 @@ function formatRetentionLabel(hours: number): string {
     return '1 hour';
   }
   return `${hours} hours`;
+}
+
+function formatTimestamp(value?: string | null): string {
+  if (!value) {
+    return 'Unavailable';
+  }
+  const parsed = new Date(value);
+  if (Number.isNaN(parsed.getTime())) {
+    return value;
+  }
+  return parsed.toLocaleString();
+}
+
+function formatAuditReason(reasonCode: string): string {
+  const labels: Record<string, string> = {
+    combined_risk_review: 'Review threshold reached',
+    combined_risk_block: 'Block threshold reached at inspection',
+    combined_risk_block_enforced: 'Blocked by combined risk policy',
+    prompt_attack_block_enforced: 'Blocked by prompt-injection guardrail',
+    outbound_llm_disabled: 'Blocked because outbound LLM is disabled',
+  };
+  return labels[reasonCode] ?? reasonCode.replace(/_/g, ' ');
 }
 
 function isRiskDecisionBlocked(result: InspectResponse, threshold: number): boolean {
@@ -221,14 +248,17 @@ export default function App() {
   const [adminSettingsPayload, setAdminSettingsPayload] = useState<AdminSettingsResponse | null>(null);
   const [adminDraft, setAdminDraft] = useState<AdminSettings | null>(null);
   const [isLoadingAdminSettings, setIsLoadingAdminSettings] = useState(false);
+  const [adminAuditPayload, setAdminAuditPayload] = useState<AuditEventsResponse | null>(null);
+  const [adminAuditFilter, setAdminAuditFilter] = useState<AdminAuditFilter>('ALL');
+  const [isLoadingAdminAudit, setIsLoadingAdminAudit] = useState(false);
   const [isSavingAdminSettings, setIsSavingAdminSettings] = useState(false);
   const [isAdminLoggingIn, setIsAdminLoggingIn] = useState(false);
   const [isAdminLoggingOut, setIsAdminLoggingOut] = useState(false);
   const [adminLoginEmail, setAdminLoginEmail] = useState('');
   const [adminLoginPassword, setAdminLoginPassword] = useState('');
   const [model, setModel] = useState(DEFAULT_MODEL);
-  const [temperature, setTemperature] = useState(0.2);
-  const [maxTokens, setMaxTokens] = useState(800);
+  const [temperature, setTemperature] = useState(1.0);
+  const [maxTokens, setMaxTokens] = useState(1000);
 
   const fileInputRef = useRef<HTMLInputElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
@@ -399,6 +429,7 @@ export default function App() {
     setAdminSession({ authenticated: false, email: null });
     setAdminSettingsPayload(null);
     setAdminDraft(null);
+    setAdminAuditPayload(null);
     setAdminLoginPassword('');
     setActiveView('admin');
     setBannerError(message);
@@ -427,6 +458,27 @@ export default function App() {
     }
   };
 
+  const loadAdminAuditState = async (nextFilter: AdminAuditFilter = adminAuditFilter) => {
+    setIsLoadingAdminAudit(true);
+    try {
+      const payload = await getAdminAuditEvents({
+        eventType: nextFilter,
+        limit: AUDIT_LOG_LIMIT,
+      });
+      setAdminAuditPayload(payload);
+      setAdminAuditFilter(nextFilter);
+    } catch (error) {
+      const detail = error instanceof Error ? error.message : 'Failed to load admin audit logs.';
+      if (detail.includes('Admin authentication required')) {
+        handleAdminUnauthorized('Admin session expired. Sign in again.');
+      } else {
+        setBannerError(detail);
+      }
+    } finally {
+      setIsLoadingAdminAudit(false);
+    }
+  };
+
   const openSettingsPage = () => {
     setActiveView('settings');
     setBannerError(null);
@@ -441,6 +493,7 @@ export default function App() {
     setConfirmDeleteId(null);
     if (adminSession.authenticated) {
       void loadAdminSettingsState();
+      void loadAdminAuditState(adminAuditFilter);
     }
   };
 
@@ -480,7 +533,7 @@ export default function App() {
       setAdminSessionStatus('ready');
       setAdminLoginPassword('');
       setSettingsNotice(`Signed in as ${payload.email}.`);
-      await loadAdminSettingsState();
+      await Promise.all([loadAdminSettingsState(), loadAdminAuditState(adminAuditFilter)]);
     } catch (error) {
       setBannerError(error instanceof Error ? error.message : 'Failed to sign in to admin.');
     } finally {
@@ -496,6 +549,7 @@ export default function App() {
       setAdminSession({ authenticated: false, email: null });
       setAdminSettingsPayload(null);
       setAdminDraft(null);
+      setAdminAuditPayload(null);
       setAdminLoginPassword('');
       setSettingsNotice('Admin session closed.');
     } catch (error) {
@@ -666,6 +720,7 @@ export default function App() {
       : Boolean(healthInfo.openrouter_key_present));
   const adminMetadata = adminSettingsPayload?.metadata ?? null;
   const adminSettings = adminSettingsPayload?.settings ?? null;
+  const adminAuditSummary = adminAuditPayload?.summary ?? null;
   const adminEmail = adminSession.email ?? null;
   const adminBounds = adminMetadata?.bounds;
   const adminDraftJson = adminDraft ? JSON.stringify(adminDraft) : '';
@@ -1218,6 +1273,174 @@ export default function App() {
             </button>
             <div className="text-sm text-gray-400">Changes apply immediately.</div>
           </div>
+
+          <section className="rounded-3xl border border-white/10 bg-[#191919] p-6">
+            <div className="flex flex-wrap items-start justify-between gap-4">
+              <div>
+                <h2 className="text-lg font-semibold text-white">Audit log</h2>
+                <p className="mt-1 max-w-3xl text-sm text-gray-400">
+                  Durable local records of reviewed prompts and blocked activity. Excerpts stay masked for safe auditing.
+                </p>
+              </div>
+              <button
+                onClick={() => {
+                  void loadAdminAuditState(adminAuditFilter);
+                }}
+                disabled={isLoadingAdminAudit}
+                className="rounded-xl border border-white/10 bg-white/5 px-4 py-2.5 text-sm text-gray-300 hover:bg-white/10 disabled:opacity-50"
+              >
+                {isLoadingAdminAudit ? (
+                  <span className="inline-flex items-center gap-2">
+                    <Loader2 className="h-4 w-4 animate-spin" />
+                    Refreshing
+                  </span>
+                ) : (
+                  'Refresh logs'
+                )}
+              </button>
+            </div>
+
+            <div className="mt-6 grid gap-3 md:grid-cols-2 xl:grid-cols-4">
+              <div className="rounded-2xl border border-white/10 bg-[#202020] px-4 py-4">
+                <div className="text-[10px] uppercase tracking-[0.18em] text-gray-500">Total Events</div>
+                <div className="mt-2 text-2xl font-semibold text-white">{adminAuditSummary?.total_events ?? 0}</div>
+              </div>
+              <div className="rounded-2xl border border-amber-500/20 bg-amber-500/10 px-4 py-4">
+                <div className="text-[10px] uppercase tracking-[0.18em] text-amber-200/80">Review Events</div>
+                <div className="mt-2 text-2xl font-semibold text-amber-100">{adminAuditSummary?.review_events ?? 0}</div>
+              </div>
+              <div className="rounded-2xl border border-red-500/20 bg-red-500/10 px-4 py-4">
+                <div className="text-[10px] uppercase tracking-[0.18em] text-red-200/80">Block Events</div>
+                <div className="mt-2 text-2xl font-semibold text-red-100">{adminAuditSummary?.block_events ?? 0}</div>
+              </div>
+              <div className="rounded-2xl border border-white/10 bg-[#202020] px-4 py-4">
+                <div className="text-[10px] uppercase tracking-[0.18em] text-gray-500">Last Event</div>
+                <div className="mt-2 text-sm text-white">{formatTimestamp(adminAuditSummary?.last_event_at)}</div>
+              </div>
+            </div>
+
+            <div className="mt-6 flex flex-wrap items-center gap-2">
+              {(['ALL', 'REVIEW', 'BLOCK'] as const).map((filter) => (
+                <button
+                  key={filter}
+                  onClick={() => {
+                    void loadAdminAuditState(filter);
+                  }}
+                  disabled={isLoadingAdminAudit && adminAuditFilter === filter}
+                  className={cn(
+                    'rounded-full border px-3 py-1.5 text-xs uppercase tracking-[0.18em] transition-colors disabled:opacity-60',
+                    adminAuditFilter === filter
+                      ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-200'
+                      : 'border-white/10 bg-white/5 text-gray-400 hover:bg-white/10',
+                  )}
+                >
+                  {filter}
+                </button>
+              ))}
+              <div className="text-xs text-gray-500">Showing up to {AUDIT_LOG_LIMIT} recent events.</div>
+            </div>
+
+            {isLoadingAdminAudit ? (
+              <div className="mt-6 inline-flex items-center gap-2 text-sm text-gray-400">
+                <Loader2 className="h-4 w-4 animate-spin" />
+                Loading audit events...
+              </div>
+            ) : !adminAuditPayload || adminAuditPayload.events.length === 0 ? (
+              <div className="mt-6 rounded-2xl border border-dashed border-white/10 bg-[#202020] px-4 py-5 text-sm text-gray-400">
+                No audit events recorded for this filter yet.
+              </div>
+            ) : (
+              <div className="mt-6 space-y-3">
+                {adminAuditPayload.events.map((event: AuditEvent) => {
+                  const classification = event.classification ?? {};
+                  const topLabel =
+                    typeof classification['top_label'] === 'string' ? String(classification['top_label']) : null;
+                  const riskAction =
+                    typeof classification['audit_risk_action'] === 'string'
+                      ? String(classification['audit_risk_action'])
+                      : typeof classification['action'] === 'string'
+                        ? String(classification['action'])
+                        : typeof classification['decision'] === 'string'
+                          ? String(classification['decision'])
+                          : null;
+                  const promptAttackProbability =
+                    typeof classification['prompt_attack_probability'] === 'number'
+                      ? classification['prompt_attack_probability']
+                      : typeof classification['audit_prompt_attack_probability'] === 'number'
+                        ? classification['audit_prompt_attack_probability']
+                        : null;
+                  return (
+                    <div key={event.id} className="rounded-2xl border border-white/10 bg-[#202020] p-4">
+                      <div className="flex flex-wrap items-start justify-between gap-3">
+                        <div className="space-y-2">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span
+                              className={cn(
+                                'rounded-full border px-2.5 py-1 text-[11px] font-medium uppercase tracking-[0.18em]',
+                                event.event_type === 'BLOCK'
+                                  ? 'border-red-500/30 bg-red-500/10 text-red-200'
+                                  : 'border-amber-500/30 bg-amber-500/10 text-amber-200',
+                              )}
+                            >
+                              {event.event_type}
+                            </span>
+                            <span className="rounded-full border border-white/10 bg-white/5 px-2.5 py-1 text-[11px] uppercase tracking-[0.18em] text-gray-400">
+                              {event.stage}
+                            </span>
+                            <span className="text-xs text-gray-500">{formatTimestamp(event.created_at)}</span>
+                          </div>
+                          <div className="text-sm font-medium text-white">{formatAuditReason(event.reason_code)}</div>
+                          <div className="text-xs text-gray-400">
+                            message {event.message_id ?? 'n/a'} | conversation {event.conversation_id ?? 'pending'}
+                          </div>
+                        </div>
+                        <div className="text-right text-xs text-gray-400">
+                          <div>Risk score: {typeof event.risk_score === 'number' ? event.risk_score : 'n/a'}</div>
+                          <div>Action: {riskAction ?? event.event_type}</div>
+                          <div>Provider: {event.provider ?? 'n/a'}</div>
+                          <div>Model: {event.model ?? 'n/a'}</div>
+                        </div>
+                      </div>
+
+                      <div className="mt-4 grid gap-3 lg:grid-cols-[1.3fr_0.7fr]">
+                        <div className="rounded-xl border border-white/10 bg-[#181818] p-3">
+                          <div className="text-[10px] uppercase tracking-[0.18em] text-gray-500">Masked Prompt Excerpt</div>
+                          <pre className="mt-2 whitespace-pre-wrap text-xs text-gray-300">
+                            {event.content_masked_excerpt || '(empty masked prompt)'}
+                          </pre>
+                        </div>
+                        <div className="space-y-3">
+                          <div className="rounded-xl border border-white/10 bg-[#181818] p-3 text-xs text-gray-300">
+                            <div className="text-[10px] uppercase tracking-[0.18em] text-gray-500">Signals</div>
+                            <div className="mt-2">Top label: {topLabel ?? 'n/a'}</div>
+                            <div className="mt-1">
+                              Prompt attack probability:{' '}
+                              {typeof promptAttackProbability === 'number'
+                                ? promptAttackProbability.toFixed(3)
+                                : 'n/a'}
+                            </div>
+                            <div className="mt-1">Labels: {event.labels?.join(', ') || 'none'}</div>
+                          </div>
+                          <details className="rounded-xl border border-white/10 bg-[#181818] p-3 text-xs text-gray-300">
+                            <summary className="cursor-pointer font-medium text-gray-200">Reason trail</summary>
+                            <div className="mt-2 space-y-1">
+                              {(event.reasons ?? []).length > 0 ? (
+                                (event.reasons ?? []).map((reason, index) => (
+                                  <div key={`${event.id}-reason-${index}`}>{reason}</div>
+                                ))
+                              ) : (
+                                <div className="text-gray-500">No additional reasons recorded.</div>
+                              )}
+                            </div>
+                          </details>
+                        </div>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </section>
         </>
       )}
     </motion.div>

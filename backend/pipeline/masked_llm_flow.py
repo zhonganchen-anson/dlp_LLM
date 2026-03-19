@@ -30,6 +30,7 @@ from backend.llm.langchain_chat_runner import LangChainChatRunner
 from backend.llm.openrouter_client import DEFAULT_MODEL, OpenRouterClient
 from backend.privacy.mask_unmask import apply_mask, unmask_text
 from backend.storage.conversation_store import (
+    DEFAULT_AUDIT_EVENTS_LIMIT,
     DEFAULT_CHAT_RETENTION_HOURS,
     ConversationStore,
 )
@@ -355,6 +356,59 @@ class MaskedLLMFlow:
         current["chat_retention_hours"] = self.conversation_store.get_chat_retention_hours()
         return current
 
+    @staticmethod
+    def _classification_decision(classification: Dict[str, Any] | None) -> str:
+        raw_value = ""
+        if classification:
+            raw_value = str(classification.get("decision") or classification.get("action") or "")
+        return raw_value.strip().upper()
+
+    def _record_inspection_audit_event(self, record: StoredMessage) -> None:
+        decision = self._classification_decision(record.classification)
+        if decision not in {"REVIEW", "BLOCK"}:
+            return
+        reason_code = "combined_risk_review" if decision == "REVIEW" else "combined_risk_block"
+        self.conversation_store.record_audit_event(
+            event_type=decision,
+            stage="inspect",
+            reason_code=reason_code,
+            message_id=record.message_id,
+            conversation_id=self._record_conversation_id(record),
+            content_masked=record.masked_prompt,
+            risk_score=float(record.risk_score),
+            labels=record.labels,
+            classification=record.classification,
+            reasons=record.reasons,
+        )
+
+    def _record_chat_block_audit_event(
+        self,
+        *,
+        record: StoredMessage,
+        reason_code: str,
+        provider: str,
+        model: str,
+        classification_updates: Dict[str, Any] | None = None,
+        reasons: List[str] | None = None,
+    ) -> None:
+        audit_classification = dict(record.classification)
+        if classification_updates:
+            audit_classification.update(classification_updates)
+        self.conversation_store.record_audit_event(
+            event_type="BLOCK",
+            stage="chat",
+            reason_code=reason_code,
+            message_id=record.message_id,
+            conversation_id=self._record_conversation_id(record),
+            content_masked=record.masked_prompt,
+            risk_score=float(record.risk_score),
+            labels=record.labels,
+            classification=audit_classification,
+            reasons=reasons if reasons is not None else record.reasons,
+            provider=provider,
+            model=model,
+        )
+
     def _admin_settings_metadata(self) -> Dict[str, Any]:
         _, chat_retention_updated_at = self.conversation_store.get_json_setting(
             "chat_retention_hours",
@@ -391,6 +445,14 @@ class MaskedLLMFlow:
             "deleted_count": cleanup["deleted_count"],
             "deleted_conversation_ids": cleanup["deleted_conversation_ids"],
         }
+
+    def list_admin_audit_events(
+        self,
+        *,
+        event_type: str | None = None,
+        limit: int = DEFAULT_AUDIT_EVENTS_LIMIT,
+    ) -> Dict[str, Any]:
+        return self.conversation_store.list_audit_events(event_type=event_type, limit=limit)
 
     def update_admin_settings(self, *, session_email: str, settings: Dict[str, Any]) -> Dict[str, Any]:
         payload = dict(settings)
@@ -762,6 +824,7 @@ class MaskedLLMFlow:
             model_input_metadata=input_metadata,
         )
         self.store.put(record)
+        self._record_inspection_audit_event(record)
 
         return {
             "message_id": message_id,
@@ -814,6 +877,16 @@ class MaskedLLMFlow:
                 model=resolved_model,
                 usage=None,
             )
+            self._record_chat_block_audit_event(
+                record=record,
+                reason_code="outbound_llm_disabled",
+                provider="blocked_outbound_policy",
+                model=resolved_model,
+                classification_updates={
+                    "audit_guardrail_type": "OUTBOUND_LLM_DISABLED",
+                },
+                reasons=[*record.reasons, "outbound_llm_enabled=false"],
+            )
             payload: Dict[str, Any] = {
                 "message_id": message_id,
                 "conversation_id": summary["id"],
@@ -861,6 +934,23 @@ class MaskedLLMFlow:
                 model=resolved_model,
                 usage=None,
             )
+            self._record_chat_block_audit_event(
+                record=record,
+                reason_code="combined_risk_block_enforced",
+                provider="blocked_by_risk",
+                model=resolved_model,
+                classification_updates={
+                    "audit_guardrail_type": "RISK_SCORE",
+                    "audit_risk_action": risk_action,
+                    "audit_guardrail_threshold": combined_block_threshold,
+                },
+                reasons=[
+                    *record.reasons,
+                    f"risk_score={risk_score:.1f}",
+                    f"risk_action={risk_action}",
+                    f"combined_block_threshold={combined_block_threshold:.1f}",
+                ],
+            )
             payload: Dict[str, Any] = {
                 "message_id": message_id,
                 "conversation_id": summary["id"],
@@ -905,6 +995,22 @@ class MaskedLLMFlow:
                 provider="blocked_by_guardrail",
                 model=resolved_model,
                 usage=None,
+            )
+            self._record_chat_block_audit_event(
+                record=record,
+                reason_code="prompt_attack_block_enforced",
+                provider="blocked_by_guardrail",
+                model=resolved_model,
+                classification_updates={
+                    "audit_guardrail_type": "PROMPT_ATTACK_PROBABILITY",
+                    "audit_guardrail_threshold": prompt_attack_block_threshold,
+                    "audit_prompt_attack_probability": prompt_attack_probability,
+                },
+                reasons=[
+                    *record.reasons,
+                    f"prompt_attack_probability={prompt_attack_probability:.3f}",
+                    f"prompt_attack_block_threshold={prompt_attack_block_threshold:.3f}",
+                ],
             )
             payload: Dict[str, Any] = {
                 "message_id": message_id,

@@ -331,6 +331,55 @@ def test_admin_thresholds_change_business_and_combined_actions(tmp_path: Path) -
     assert inspect_out["classification"]["action"] == "REVIEW"
 
 
+def test_review_decision_records_audit_event(tmp_path: Path) -> None:
+    flow = build_flow(tmp_path, DummyChatRunner())
+    flow.update_admin_settings(
+        session_email="anson.chen@datacm.com",
+        settings={
+            "chat_retention_hours": 24,
+            "enabled_pii_labels": flow.current_admin_settings()["enabled_pii_labels"],
+            "prompt_injection_label_threshold": 0.5,
+            "prompt_attack_block_threshold": 0.8,
+            "business_thresholds": {"warn": 10, "review": 20, "block": 30},
+            "combined_thresholds": {"warn": 10, "review": 20, "block": 30},
+            "outbound_llm_enabled": True,
+        },
+    )
+
+    inspect_out = flow.inspect(prompt_text="Please summarize this.", attachments=[])
+    audit_payload = flow.list_admin_audit_events(event_type="REVIEW", limit=10)
+
+    assert inspect_out["classification"]["action"] == "REVIEW"
+    assert audit_payload["summary"]["review_events"] == 1
+    assert len(audit_payload["events"]) == 1
+    assert audit_payload["events"][0]["event_type"] == "REVIEW"
+    assert audit_payload["events"][0]["stage"] == "inspect"
+    assert audit_payload["events"][0]["reason_code"] == "combined_risk_review"
+    assert audit_payload["events"][0]["message_id"] == inspect_out["message_id"]
+
+
+def test_blocked_chat_records_audit_event(tmp_path: Path) -> None:
+    dummy_runner = DummyChatRunner()
+    flow = build_flow(tmp_path, dummy_runner)
+
+    inspect_out = flow.inspect(prompt_text="Please process this text.", attachments=[])
+    record = flow.store.get(inspect_out["message_id"])
+    assert record is not None
+    record.classification["prompt_attack_probability"] = 0.95
+
+    chat_out = flow.chat(message_id=inspect_out["message_id"], unmask_output=True)
+    audit_payload = flow.list_admin_audit_events(event_type="BLOCK", limit=10)
+
+    assert len(dummy_runner.calls) == 0
+    assert chat_out["blocked"] is True
+    assert audit_payload["summary"]["block_events"] == 1
+    assert len(audit_payload["events"]) == 1
+    assert audit_payload["events"][0]["event_type"] == "BLOCK"
+    assert audit_payload["events"][0]["stage"] == "chat"
+    assert audit_payload["events"][0]["reason_code"] == "prompt_attack_block_enforced"
+    assert audit_payload["events"][0]["conversation_id"] == chat_out["conversation_id"]
+
+
 def test_prompt_injection_label_threshold_controls_prompt_injection_tag(tmp_path: Path) -> None:
     flow = build_flow(tmp_path, DummyChatRunner())
 
