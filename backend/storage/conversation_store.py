@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import sqlite3
 import uuid
+from copy import deepcopy
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional
@@ -12,6 +13,10 @@ from typing import Any, Dict, Iterable, List, Optional
 
 DEFAULT_CHAT_RETENTION_HOURS = 24
 MAX_CHAT_RETENTION_HOURS = 24 * 365
+DEFAULT_AUDIT_EVENTS_LIMIT = 100
+MAX_AUDIT_EVENTS_LIMIT = 500
+AUDIT_EVENT_TYPES = {"REVIEW", "BLOCK"}
+AUDIT_EVENT_STAGES = {"inspect", "chat"}
 
 
 def _utc_now() -> str:
@@ -72,8 +77,38 @@ def _normalize_retention_hours(value: Any) -> int:
     return hours
 
 
+def _normalize_audit_limit(value: Any) -> int:
+    try:
+        limit = int(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("Audit log limit must be an integer.") from exc
+    if limit < 1 or limit > MAX_AUDIT_EVENTS_LIMIT:
+        raise ValueError(f"Audit log limit must be between 1 and {MAX_AUDIT_EVENTS_LIMIT}.")
+    return limit
+
+
+def _normalize_audit_event_type(value: Any) -> str | None:
+    if value is None:
+        return None
+    normalized = str(value).strip().upper()
+    if not normalized or normalized == "ALL":
+        return None
+    if normalized not in AUDIT_EVENT_TYPES:
+        allowed = ", ".join(sorted(AUDIT_EVENT_TYPES))
+        raise ValueError(f"Audit event type must be one of: {allowed}.")
+    return normalized
+
+
+def _normalize_audit_stage(value: Any) -> str:
+    normalized = str(value or "").strip().lower()
+    if normalized not in AUDIT_EVENT_STAGES:
+        allowed = ", ".join(sorted(AUDIT_EVENT_STAGES))
+        raise ValueError(f"Audit event stage must be one of: {allowed}.")
+    return normalized
+
+
 class ConversationStore:
-    """Stores masked-only conversation transcripts in SQLite."""
+    """Stores masked-only conversation transcripts and audit events in SQLite."""
 
     def __init__(self, db_path: str | Path = "data/chat_history.db") -> None:
         self.db_path = Path(db_path)
@@ -127,6 +162,29 @@ class ConversationStore:
 
                 CREATE INDEX IF NOT EXISTS idx_conversations_updated
                 ON conversations (updated_at DESC, created_at DESC);
+
+                CREATE TABLE IF NOT EXISTS audit_events (
+                    id TEXT PRIMARY KEY,
+                    event_type TEXT NOT NULL,
+                    stage TEXT NOT NULL,
+                    reason_code TEXT NOT NULL,
+                    message_id TEXT,
+                    conversation_id TEXT,
+                    content_masked_excerpt TEXT NOT NULL,
+                    risk_score REAL,
+                    labels_json TEXT,
+                    classification_json TEXT,
+                    reasons_json TEXT,
+                    provider TEXT,
+                    model TEXT,
+                    created_at TEXT NOT NULL
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_audit_events_created
+                ON audit_events (created_at DESC);
+
+                CREATE INDEX IF NOT EXISTS idx_audit_events_type_created
+                ON audit_events (event_type, created_at DESC);
                 """
             )
 
@@ -141,17 +199,44 @@ class ConversationStore:
                 ("chat_retention_hours", _serialize_json(DEFAULT_CHAT_RETENTION_HOURS), now),
             )
 
-    def get_chat_retention_hours(self) -> int:
+    def get_json_setting(self, key: str, default: Any = None) -> tuple[Any, str | None]:
         with self._connect() as conn:
             row = conn.execute(
                 """
-                SELECT value_json
+                SELECT value_json, updated_at
                 FROM app_settings
                 WHERE key = ?
                 """,
-                ("chat_retention_hours",),
+                (key,),
             ).fetchone()
-        raw_value = _deserialize_json(row["value_json"], DEFAULT_CHAT_RETENTION_HOURS) if row else DEFAULT_CHAT_RETENTION_HOURS
+        if row is None:
+            return deepcopy(default), None
+        return _deserialize_json(row["value_json"], deepcopy(default)), row["updated_at"]
+
+    def set_json_setting(self, key: str, value: Any) -> str:
+        updated_at = _utc_now()
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO app_settings (key, value_json, updated_at)
+                VALUES (?, ?, ?)
+                ON CONFLICT(key) DO UPDATE SET
+                    value_json = excluded.value_json,
+                    updated_at = excluded.updated_at
+                """,
+                (key, _serialize_json(value), updated_at),
+            )
+        return updated_at
+
+    def ensure_json_setting(self, key: str, default: Any) -> tuple[Any, str]:
+        value, updated_at = self.get_json_setting(key, default)
+        if updated_at is not None:
+            return value, updated_at
+        updated_at = self.set_json_setting(key, default)
+        return deepcopy(default), updated_at
+
+    def get_chat_retention_hours(self) -> int:
+        raw_value, _ = self.get_json_setting("chat_retention_hours", DEFAULT_CHAT_RETENTION_HOURS)
         return _normalize_retention_hours(raw_value)
 
     def get_settings(self) -> Dict[str, Any]:
@@ -163,18 +248,7 @@ class ConversationStore:
 
     def set_chat_retention_hours(self, hours: int) -> Dict[str, Any]:
         chat_retention_hours = _normalize_retention_hours(hours)
-        now = _utc_now()
-        with self._connect() as conn:
-            conn.execute(
-                """
-                INSERT INTO app_settings (key, value_json, updated_at)
-                VALUES (?, ?, ?)
-                ON CONFLICT(key) DO UPDATE SET
-                    value_json = excluded.value_json,
-                    updated_at = excluded.updated_at
-                """,
-                ("chat_retention_hours", _serialize_json(chat_retention_hours), now),
-            )
+        self.set_json_setting("chat_retention_hours", chat_retention_hours)
         return self.get_settings()
 
     def purge_expired_conversations(self) -> Dict[str, Any]:
@@ -407,6 +481,183 @@ class ConversationStore:
                 continue
             history.append({"role": role, "content": str(row["content_masked"] or "")})
         return history
+
+    def _deserialize_audit_event_row(self, row: sqlite3.Row) -> Dict[str, Any]:
+        return {
+            "id": row["id"],
+            "event_type": row["event_type"],
+            "stage": row["stage"],
+            "reason_code": row["reason_code"],
+            "message_id": row["message_id"],
+            "conversation_id": row["conversation_id"],
+            "content_masked_excerpt": row["content_masked_excerpt"],
+            "risk_score": row["risk_score"],
+            "labels": _deserialize_json(row["labels_json"], []),
+            "classification": _deserialize_json(row["classification_json"], {}),
+            "reasons": _deserialize_json(row["reasons_json"], []),
+            "provider": row["provider"],
+            "model": row["model"],
+            "created_at": row["created_at"],
+        }
+
+    def record_audit_event(
+        self,
+        *,
+        event_type: str,
+        stage: str,
+        reason_code: str,
+        content_masked: str,
+        message_id: str | None = None,
+        conversation_id: str | None = None,
+        risk_score: float | None = None,
+        labels: Iterable[str] | None = None,
+        classification: Dict[str, Any] | None = None,
+        reasons: Iterable[str] | None = None,
+        provider: str | None = None,
+        model: str | None = None,
+    ) -> Dict[str, Any]:
+        normalized_event_type = _normalize_audit_event_type(event_type)
+        if normalized_event_type is None:
+            raise ValueError("Audit event type is required.")
+        normalized_stage = _normalize_audit_stage(stage)
+        normalized_reason = str(reason_code or "").strip()
+        if not normalized_reason:
+            raise ValueError("Audit event reason_code is required.")
+
+        created_at = _utc_now()
+        event_id = uuid.uuid4().hex
+        excerpt = _trim_text(content_masked, 240)
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO audit_events (
+                    id,
+                    event_type,
+                    stage,
+                    reason_code,
+                    message_id,
+                    conversation_id,
+                    content_masked_excerpt,
+                    risk_score,
+                    labels_json,
+                    classification_json,
+                    reasons_json,
+                    provider,
+                    model,
+                    created_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    event_id,
+                    normalized_event_type,
+                    normalized_stage,
+                    normalized_reason,
+                    message_id,
+                    conversation_id,
+                    excerpt,
+                    risk_score,
+                    _serialize_json(list(labels or [])),
+                    _serialize_json(classification or {}),
+                    _serialize_json(list(reasons or [])),
+                    provider,
+                    model,
+                    created_at,
+                ),
+            )
+
+        return {
+            "id": event_id,
+            "event_type": normalized_event_type,
+            "stage": normalized_stage,
+            "reason_code": normalized_reason,
+            "message_id": message_id,
+            "conversation_id": conversation_id,
+            "content_masked_excerpt": excerpt,
+            "risk_score": risk_score,
+            "labels": list(labels or []),
+            "classification": deepcopy(classification or {}),
+            "reasons": list(reasons or []),
+            "provider": provider,
+            "model": model,
+            "created_at": created_at,
+        }
+
+    def audit_event_summary(self) -> Dict[str, Any]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT event_type, COUNT(*) AS total
+                FROM audit_events
+                GROUP BY event_type
+                """
+            ).fetchall()
+            last_row = conn.execute(
+                """
+                SELECT MAX(created_at) AS last_event_at, COUNT(*) AS total_events
+                FROM audit_events
+                """
+            ).fetchone()
+
+        counts = {str(row["event_type"]): int(row["total"] or 0) for row in rows}
+        total_events = int(last_row["total_events"] or 0) if last_row is not None else 0
+        last_event_at = str(last_row["last_event_at"]) if last_row and last_row["last_event_at"] else None
+        return {
+            "total_events": total_events,
+            "review_events": counts.get("REVIEW", 0),
+            "block_events": counts.get("BLOCK", 0),
+            "last_event_at": last_event_at,
+        }
+
+    def list_audit_events(
+        self,
+        *,
+        event_type: str | None = None,
+        limit: int = DEFAULT_AUDIT_EVENTS_LIMIT,
+    ) -> Dict[str, Any]:
+        normalized_event_type = _normalize_audit_event_type(event_type)
+        normalized_limit = _normalize_audit_limit(limit)
+        params: List[Any] = []
+        where_sql = ""
+        if normalized_event_type is not None:
+            where_sql = "WHERE event_type = ?"
+            params.append(normalized_event_type)
+        params.append(normalized_limit)
+
+        with self._connect() as conn:
+            rows = conn.execute(
+                f"""
+                SELECT
+                    id,
+                    event_type,
+                    stage,
+                    reason_code,
+                    message_id,
+                    conversation_id,
+                    content_masked_excerpt,
+                    risk_score,
+                    labels_json,
+                    classification_json,
+                    reasons_json,
+                    provider,
+                    model,
+                    created_at
+                FROM audit_events
+                {where_sql}
+                ORDER BY created_at DESC, rowid DESC
+                LIMIT ?
+                """,
+                params,
+            ).fetchall()
+
+        return {
+            "events": [self._deserialize_audit_event_row(row) for row in rows],
+            "summary": self.audit_event_summary(),
+            "filters": {
+                "event_type": normalized_event_type,
+                "limit": normalized_limit,
+            },
+        }
 
     def persist_turn(
         self,
