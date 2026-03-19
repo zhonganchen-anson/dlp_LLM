@@ -152,6 +152,7 @@ class PromptInjectionClassifier:
             self.config.model_name,
             auto_tokenizer_cls=auto_tokenizer_cls,
             local_files_only=self.config.local_files_only,
+            apply_manual_fix=False,
         )
         model = auto_model_cls.from_pretrained(
             self.config.model_name,

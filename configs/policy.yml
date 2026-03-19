@@ -8,7 +8,6 @@ pii:
     - EMAIL
     - PHONE
     - ADDRESS
-    - ORG
     - ID
     - CREDIT_CARD
     - SSN
