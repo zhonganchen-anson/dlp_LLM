@@ -119,6 +119,7 @@ def load_tokenizer_with_mistral_regex_fix(
     pretrained_model_name_or_path: Any,
     *,
     auto_tokenizer_cls: Any = None,
+    apply_manual_fix: bool = True,
     **kwargs: Any,
 ) -> Any:
     """
@@ -146,7 +147,7 @@ def load_tokenizer_with_mistral_regex_fix(
     with _silence_transformers_tokenizer_warning():
         tokenizer = auto_tokenizer_cls.from_pretrained(pretrained_model_name_or_path, **kwargs)
 
-    if _should_apply_manual_fix(tokenizer, pretrained_model_name_or_path):
+    if apply_manual_fix and _should_apply_manual_fix(tokenizer, pretrained_model_name_or_path):
         return apply_mistral_regex_fix(tokenizer)
     return tokenizer
 

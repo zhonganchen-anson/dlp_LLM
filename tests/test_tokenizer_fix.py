@@ -44,6 +44,43 @@ def test_load_tokenizer_with_mistral_regex_fix_applies_patch_for_local_deberta(t
     assert "Split(" in str(tokenizer.backend_tokenizer.pre_tokenizer)
 
 
+def test_load_tokenizer_with_mistral_regex_fix_can_skip_manual_patch(tmp_path) -> None:
+    import tokenizers
+
+    model_dir = tmp_path / "prompt_injection_model"
+    model_dir.mkdir()
+    (model_dir / "tokenizer_config.json").write_text(
+        json.dumps({"_name_or_path": "microsoft/deberta-v3-base"}),
+        encoding="utf-8",
+    )
+
+    class DebertaV2Tokenizer:
+        def __init__(self) -> None:
+            tokenizer = tokenizers.Tokenizer(tokenizers.models.WordLevel({"[UNK]": 0}, unk_token="[UNK]"))
+            tokenizer.pre_tokenizer = tokenizers.pre_tokenizers.ByteLevel(add_prefix_space=False, use_regex=False)
+            self.backend_tokenizer = tokenizer
+            self.fix_mistral_regex = False
+            self.vocab_size = 128100
+            self.init_kwargs = {}
+
+    class _FakeAutoTokenizer:
+        @staticmethod
+        def from_pretrained(*_args: object, **kwargs: object) -> DebertaV2Tokenizer:
+            if kwargs.get("fix_mistral_regex") is True:
+                raise TypeError("multiple values for keyword argument 'fix_mistral_regex'")
+            return DebertaV2Tokenizer()
+
+    tokenizer = load_tokenizer_with_mistral_regex_fix(
+        str(model_dir.resolve()),
+        auto_tokenizer_cls=_FakeAutoTokenizer,
+        local_files_only=True,
+        apply_manual_fix=False,
+    )
+
+    assert getattr(tokenizer, "fix_mistral_regex", False) is False
+    assert "Split(" not in str(tokenizer.backend_tokenizer.pre_tokenizer)
+
+
 def test_gliner_masker_applies_tokenizer_fix_before_loading_model(
     monkeypatch,
     tmp_path,
