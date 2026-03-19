@@ -8,6 +8,7 @@ uvicorn>=0.31
 itsdangerous>=2.2
 requests>=2.32
 python-dotenv>=1.0
+huggingface-hub>=0.23
 langchain-core>=0.3.0
 langchain-openai>=0.2.0
 langchain-google-genai>=2.0.0
