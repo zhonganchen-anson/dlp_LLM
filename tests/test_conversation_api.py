@@ -189,6 +189,48 @@ def test_runtime_endpoint_returns_processing_devices(api_client: TestClient) -> 
     assert payload["admin_settings"]["combined_thresholds"]["block"] == 100
 
 
+def test_preload_flow_on_startup_builds_flow_when_enabled(monkeypatch: pytest.MonkeyPatch) -> None:
+    original_flow = app_module._FLOW
+    sentinel = object()
+    calls: List[str] = []
+
+    def _fake_get_flow():
+        calls.append("called")
+        app_module._FLOW = sentinel  # type: ignore[assignment]
+        return sentinel
+
+    monkeypatch.delenv("DLP_PRELOAD_FLOW_ON_STARTUP", raising=False)
+    monkeypatch.setattr(app_module, "get_flow", _fake_get_flow)
+    app_module._FLOW = None
+
+    try:
+        app_module.preload_flow_on_startup()
+        assert calls == ["called"]
+        assert app_module._FLOW is sentinel
+    finally:
+        app_module._FLOW = original_flow
+
+
+def test_preload_flow_on_startup_skips_when_disabled(monkeypatch: pytest.MonkeyPatch) -> None:
+    original_flow = app_module._FLOW
+    calls: List[str] = []
+
+    def _fake_get_flow():
+        calls.append("called")
+        return object()
+
+    monkeypatch.setenv("DLP_PRELOAD_FLOW_ON_STARTUP", "false")
+    monkeypatch.setattr(app_module, "get_flow", _fake_get_flow)
+    app_module._FLOW = None
+
+    try:
+        app_module.preload_flow_on_startup()
+        assert calls == []
+        assert app_module._FLOW is None
+    finally:
+        app_module._FLOW = original_flow
+
+
 def test_delete_conversation_endpoint_removes_saved_thread(api_client: TestClient) -> None:
     inspect_response = api_client.post("/api/inspect", json={"text": "Delete this thread", "attachments": []})
     chatted = api_client.post(

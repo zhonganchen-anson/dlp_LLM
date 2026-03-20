@@ -153,6 +153,36 @@ def test_flow_includes_masked_attachment_text_for_llm(tmp_path: Path) -> None:
     assert "alex.rivera@example.com" in chat_out["final_response"]
 
 
+def test_flow_inspect_accepts_xlsx_attachment_without_tempfile_lock(tmp_path: Path) -> None:
+    openpyxl = pytest.importorskip("openpyxl")
+    dummy_runner = DummyChatRunner()
+    flow = build_flow(tmp_path, dummy_runner)
+
+    workbook = openpyxl.Workbook()
+    sheet = workbook.active
+    sheet.title = "Roster"
+    sheet["A1"] = "Employee"
+    sheet["B1"] = "Email"
+    sheet["A2"] = "Alex Rivera"
+    sheet["B2"] = "alex.rivera@example.com"
+
+    workbook_path = tmp_path / "attachment.xlsx"
+    workbook.save(workbook_path)
+    workbook.close()
+
+    attachment_b64 = base64.b64encode(workbook_path.read_bytes()).decode("ascii")
+
+    inspect_out = flow.inspect(
+        prompt_text="Review the attached spreadsheet.",
+        attachments=[{"name": "attachment.xlsx", "content_base64": attachment_b64}],
+        session_id="session-xlsx",
+    )
+
+    assert inspect_out["model_input_metadata"]["attachments_provided"] == 1
+    assert "[ATTACHMENTS_MASKED]" in inspect_out["masked_text"]
+    assert "attachment.xlsx" in inspect_out["masked_text"]
+
+
 def test_follow_up_turn_uses_prior_masked_history(tmp_path: Path) -> None:
     dummy_runner = DummyChatRunner()
     flow = build_flow(tmp_path, dummy_runner)

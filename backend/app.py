@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import os
 import secrets
+from time import perf_counter
 from typing import Any, Dict, List, Optional
 
 from dotenv import load_dotenv
@@ -22,6 +23,10 @@ from backend.pipeline.masked_llm_flow import MaskedLLMFlow
 load_dotenv()
 
 LOGGER = logging.getLogger(__name__)
+
+
+def _env_flag(name: str, default: str = "false") -> bool:
+    return (os.getenv(name, default) or "").strip().lower() in {"1", "true", "yes", "on"}
 
 
 def _cors_allow_origins() -> List[str]:
@@ -68,6 +73,26 @@ def get_flow() -> MaskedLLMFlow:
     if _FLOW is None:
         _FLOW = MaskedLLMFlow(ttl_seconds=int(os.getenv("DLP_MESSAGE_TTL_SECONDS", "1800")))
     return _FLOW
+
+
+def _should_preload_flow_on_startup() -> bool:
+    return _env_flag("DLP_PRELOAD_FLOW_ON_STARTUP", "true")
+
+
+@app.on_event("startup")
+def preload_flow_on_startup() -> None:
+    global _FLOW
+    if not _should_preload_flow_on_startup():
+        LOGGER.info("Skipping MaskedLLMFlow preload because DLP_PRELOAD_FLOW_ON_STARTUP is disabled.")
+        return
+    if _FLOW is not None:
+        LOGGER.info("MaskedLLMFlow already initialized before startup preload.")
+        return
+
+    LOGGER.info("Preloading MaskedLLMFlow on startup.")
+    started_at = perf_counter()
+    get_flow()
+    LOGGER.info("MaskedLLMFlow startup preload completed in %.2fs.", perf_counter() - started_at)
 
 
 def _admin_auth_store() -> AdminAuthStore:
@@ -170,12 +195,7 @@ def health() -> Dict[str, Any]:
     settings = flow.current_admin_settings()
     openrouter_key_present = bool((os.getenv("OPENROUTER_API_KEY", "") or "").strip())
     google_key_present = bool((os.getenv("GOOGLE_AI_STUDIO_API_KEY", "") or "").strip())
-    absolute_offline_mode = (os.getenv("DLP_ABSOLUTE_OFFLINE", "true") or "").strip().lower() in {
-        "1",
-        "true",
-        "yes",
-        "on",
-    }
+    absolute_offline_mode = _env_flag("DLP_ABSOLUTE_OFFLINE", "true")
     return {
         "ok": True,
         "openrouter_key_present": openrouter_key_present,
@@ -188,12 +208,7 @@ def health() -> Dict[str, Any]:
         "business_thresholds": settings["business_thresholds"],
         "combined_thresholds": settings["combined_thresholds"],
         "enabled_pii_labels": settings["enabled_pii_labels"],
-        "force_cuda_configured": (os.getenv("DLP_FORCE_CUDA", "false") or "").strip().lower() in {
-            "1",
-            "true",
-            "yes",
-            "on",
-        },
+        "force_cuda_configured": _env_flag("DLP_FORCE_CUDA", "false"),
         "default_models": {
             "openrouter": DEFAULT_MODEL,
             "google_ai_studio": GOOGLE_DEFAULT_MODEL,

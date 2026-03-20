@@ -77,8 +77,10 @@ npm install
 
 ## Required Local Models
 
-The local DLP pipeline expects Hugging Face model snapshots to already exist under `models/`.
-By default the backend starts with `DLP_ABSOLUTE_OFFLINE=true`, so these folders must be present before you run the app.
+This project loads its local classifiers from the `models/` folder.
+The local DLP pipeline expects Hugging Face model snapshots to already exist under `models/`, and by default the
+backend starts with `DLP_ABSOLUTE_OFFLINE=true`, so these folders must be present before you run the app.
+For GLiNER, this repo is aligned to `nvidia/gliner-pii` in `models/gliner_pii`.
 
 Required model folders:
 
@@ -88,7 +90,7 @@ Required model folders:
 
 ### Recommended: download with the helper script
 
-Download all required models:
+Download all required local model snapshots:
 
 ```bash
 python download_model.py
@@ -102,7 +104,7 @@ python download_model.py --model prompt_injection_model
 python download_model.py --model deberta_zeroshot
 ```
 
-If you already downloaded the older `urchade/gliner_multi_pii-v1` snapshot into `models/gliner_pii`, replace it with a clean download:
+If `models/gliner_pii` already contains files from the older `urchade/gliner_multi_pii-v1` setup, replace it cleanly:
 
 ```bash
 python download_model.py --model gliner_pii --fresh
@@ -110,7 +112,8 @@ python download_model.py --model gliner_pii --fresh
 
 ### Manual Hugging Face download
 
-If you prefer to download from the Hugging Face website, fetch these three repos and place their files in these exact folders:
+If you prefer to download from the Hugging Face website, fetch these three repos and place their files in these exact
+folders:
 
 ```text
 models/
@@ -122,9 +125,11 @@ models/
 Important:
 
 - put the model files directly inside each folder, not inside an extra nested repo-name directory
+- the GLiNER folder must contain an actual model weight file such as `pytorch_model.bin`
 - each folder should contain files like `config.json`, tokenizer files, and model weights such as `model.safetensors`
 - these local model directories are ignored by Git, so they must be downloaded separately on every new machine
-- the Hugging Face page may display the name as `nvidia/gliner-PII`, but use the canonical repo id `nvidia/gliner-pii` in commands
+- the app may run with offline flags enabled, so download the model snapshots before starting the backend on a new machine
+- the Hugging Face page title may show `GLiNER-PII`, but the repo id to use in commands is `nvidia/gliner-pii`
 
 If those folders are missing, the local classifier startup will fail or fall back to reduced protection modes.
 
@@ -167,8 +172,10 @@ Admin auth notes:
 ### Backend
 
 ```bash
-uvicorn backend.app:app --host 127.0.0.1 --port 8787 --reload
+uvicorn backend.app:app --host 127.0.0.1 --port 8787
 ```
+
+On Windows, prefer running the backend without `--reload`. The hot-reload supervisor can fail to expose a working listener while large local models are preloading, which shows up in the frontend as `ECONNREFUSED 127.0.0.1:8787` even though the backend console looks healthy.
 
 ### Frontend
 
@@ -202,10 +209,15 @@ Admin accounts live in `configs/admin_auth.yml`:
 
 ```yaml
 admins:
-  - email: your.admin@example.com
+  - email: admin@example.com
     password_hash: pbkdf2_sha256$...
     active: true
 ```
+
+Default local admin credentials:
+
+- email: `admin@example.com`
+- password: `admin`
 
 Rules:
 

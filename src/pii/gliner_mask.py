@@ -2,12 +2,17 @@
 
 from __future__ import annotations
 
+import importlib
 import logging
+import os
+import platform
 import re
 from collections import defaultdict
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Any, Dict, List, Tuple
+import sys
+from typing import Any, Dict, Iterator, List, Tuple
 
 from src.utils.tokenizers import ensure_gliner_tokenizer_mistral_regex_fix
 
@@ -59,10 +64,93 @@ GLINER_QUERY_TO_CANONICAL = {
 
 def _cuda_available() -> bool:
     try:
-        import torch
+        torch = _load_torch_module()
     except Exception:
         return False
     return bool(torch.cuda.is_available())
+
+
+def _windows_processor_architecture() -> str:
+    return (
+        os.environ.get("PROCESSOR_ARCHITEW6432")
+        or os.environ.get("PROCESSOR_ARCHITECTURE")
+        or "AMD64"
+    )
+
+
+@contextmanager
+def _fast_windows_platform_probe() -> Iterator[None]:
+    if not sys.platform.startswith("win"):
+        yield
+        return
+
+    architecture = _windows_processor_architecture()
+    release = "10"
+    version = "10.0.0"
+    original_machine = platform.machine
+    original_processor = platform.processor
+    original_release = platform.release
+    original_system = platform.system
+    original_uname = platform.uname
+    original_version = platform.version
+
+    class _FastUname(tuple):
+        __slots__ = ()
+        _fields = ("system", "node", "release", "version", "machine", "processor")
+
+        def __new__(cls) -> "_FastUname":
+            return tuple.__new__(cls, ("Windows", "", release, version, architecture, architecture))
+
+        @property
+        def system(self) -> str:
+            return "Windows"
+
+        @property
+        def node(self) -> str:
+            return ""
+
+        @property
+        def release(self) -> str:
+            return release
+
+        @property
+        def version(self) -> str:
+            return version
+
+        @property
+        def machine(self) -> str:
+            return architecture
+
+        @property
+        def processor(self) -> str:
+            return architecture
+
+    try:
+        platform.machine = lambda: architecture
+        platform.processor = lambda: architecture
+        platform.release = lambda: release
+        platform.system = lambda: "Windows"
+        platform.uname = lambda: _FastUname()
+        platform.version = lambda: version
+        yield
+    finally:
+        platform.machine = original_machine
+        platform.processor = original_processor
+        platform.release = original_release
+        platform.system = original_system
+        platform.uname = original_uname
+        platform.version = original_version
+
+
+def _load_torch_module() -> Any:
+    existing = sys.modules.get("torch")
+    if existing is not None:
+        return existing
+
+    # On some Windows machines the first torch import can stall inside
+    # platform WMI queries. Patch those probes just for the import itself.
+    with _fast_windows_platform_probe():
+        return importlib.import_module("torch")
 
 
 def _is_retryable_model_runtime_error(exc: Exception) -> bool:
@@ -248,8 +336,7 @@ class GlinerPIIMasker:
         model = GLiNER.from_pretrained(self.model_name_or_path, local_files_only=True)
         if hasattr(model, "to"):
             try:
-                import torch
-
+                torch = _load_torch_module()
                 model = model.to(dtype=torch.float32)
             except Exception:
                 pass
@@ -266,7 +353,9 @@ class GlinerPIIMasker:
         if self.force_regex_fallback:
             return
         try:
-            from gliner import GLiNER  # type: ignore
+            with _fast_windows_platform_probe():
+                _load_torch_module()
+                from gliner import GLiNER  # type: ignore
         except Exception:
             return
 

@@ -1,10 +1,12 @@
 from __future__ import annotations
 
 import json
+import platform
 import sys
 import types
+from unittest.mock import patch
 
-from src.pii.gliner_mask import GlinerPIIMasker
+from src.pii.gliner_mask import GlinerPIIMasker, _load_torch_module
 from src.utils.tokenizers import load_tokenizer_with_mistral_regex_fix
 
 
@@ -43,7 +45,6 @@ def test_load_tokenizer_with_mistral_regex_fix_applies_patch_for_local_deberta(t
     assert getattr(tokenizer, "fix_mistral_regex", False) is True
     assert "Split(" in str(tokenizer.backend_tokenizer.pre_tokenizer)
 
-
 def test_load_tokenizer_with_mistral_regex_fix_can_skip_manual_patch(tmp_path) -> None:
     import tokenizers
 
@@ -81,10 +82,7 @@ def test_load_tokenizer_with_mistral_regex_fix_can_skip_manual_patch(tmp_path) -
     assert "Split(" not in str(tokenizer.backend_tokenizer.pre_tokenizer)
 
 
-def test_gliner_masker_applies_tokenizer_fix_before_loading_model(
-    monkeypatch,
-    tmp_path,
-) -> None:
+def test_gliner_masker_applies_tokenizer_fix_before_loading_model(tmp_path) -> None:
     load_events: list[str] = []
 
     class _FakeModel:
@@ -99,19 +97,59 @@ def test_gliner_masker_applies_tokenizer_fix_before_loading_model(
     fake_gliner_module = types.ModuleType("gliner")
     fake_gliner_module.GLiNER = _FakeGLiNER
 
-    monkeypatch.setitem(sys.modules, "gliner", fake_gliner_module)
-    monkeypatch.setattr(
-        "src.pii.gliner_mask.ensure_gliner_tokenizer_mistral_regex_fix",
-        lambda: load_events.append("fix"),
-    )
-    monkeypatch.setattr("src.pii.gliner_mask._cuda_available", lambda: False)
-
     model_dir = tmp_path / "gliner_pii"
     model_dir.mkdir()
 
-    masker = GlinerPIIMasker(
-        model_name_or_path=str(model_dir.resolve()),
-    )
+    with patch.dict(sys.modules, {"gliner": fake_gliner_module}, clear=False):
+        with patch(
+            "src.pii.gliner_mask.ensure_gliner_tokenizer_mistral_regex_fix",
+            lambda: load_events.append("fix"),
+        ):
+            with patch(
+                "src.pii.gliner_mask._load_torch_module",
+                lambda: load_events.append("torch"),
+            ):
+                with patch("src.pii.gliner_mask._cuda_available", lambda: False):
+                    masker = GlinerPIIMasker(
+                        model_name_or_path=str(model_dir.resolve()),
+                    )
 
-    assert load_events == ["fix", "load"]
+    assert load_events == ["torch", "fix", "load"]
     assert masker.backend == "gliner"
+
+
+def test_load_torch_module_uses_windows_platform_workaround(monkeypatch) -> None:
+    fake_torch = types.ModuleType("torch")
+    original_machine = platform.machine
+    original_processor = platform.processor
+    original_system = platform.system
+    original_uname = platform.uname
+    captured: dict[str, str] = {}
+
+    monkeypatch.setattr("src.pii.gliner_mask.sys.platform", "win32")
+    monkeypatch.setenv("PROCESSOR_ARCHITECTURE", "AMD64")
+    monkeypatch.delenv("PROCESSOR_ARCHITEW6432", raising=False)
+    monkeypatch.delitem(sys.modules, "torch", raising=False)
+
+    def _fake_import_module(name: str) -> types.ModuleType:
+        assert name == "torch"
+        captured["system"] = platform.system()
+        captured["machine"] = platform.machine()
+        uname = platform.uname()
+        captured["uname_machine"] = getattr(uname, "machine")
+        captured["uname_processor"] = getattr(uname, "processor")
+        return fake_torch
+
+    monkeypatch.setattr("src.pii.gliner_mask.importlib.import_module", _fake_import_module)
+
+    assert _load_torch_module() is fake_torch
+    assert captured == {
+        "system": "Windows",
+        "machine": "AMD64",
+        "uname_machine": "AMD64",
+        "uname_processor": "AMD64",
+    }
+    assert platform.machine is original_machine
+    assert platform.processor is original_processor
+    assert platform.system is original_system
+    assert platform.uname is original_uname

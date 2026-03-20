@@ -11,15 +11,15 @@ from huggingface_hub import snapshot_download
 REPO_ROOT = Path(__file__).resolve().parent
 MODELS_DIR = REPO_ROOT / "models"
 REPO_MARKER_FILENAME = ".hf_repo_id"
-LEGACY_MODEL_REPO_IDS = {
-    "gliner_pii": (
-        "urchade/gliner_multi_pii-v1",
-    ),
-}
 MODEL_SNAPSHOTS = {
     "gliner_pii": "nvidia/gliner-pii",
     "prompt_injection_model": "ProtectAI/deberta-v3-base-prompt-injection-v2",
     "deberta_zeroshot": "MoritzLaurer/deberta-v3-base-zeroshot-v1",
+}
+LEGACY_MODEL_REPO_IDS = {
+    "gliner_pii": (
+        "urchade/gliner_multi_pii-v1",
+    ),
 }
 
 
